@@ -1,0 +1,2416 @@
+# -*- coding: utf-8 -*-
+"""
+界面使用 Python 标准库；图片读取、裁切和缩放使用 Pillow。
+运行源码前可执行：python -m pip install Pillow
+"""
+from dataclasses import dataclass
+import sys
+import time
+import math
+import webbrowser
+import os
+import threading
+from pathlib import Path
+import ctypes
+from ctypes import wintypes
+import tkinter as tk
+from tkinter import ttk, colorchooser, filedialog, messagebox
+from typing import Optional
+from PIL import Image, ImageOps, ImageTk
+from tkinter import font as tkfont
+
+
+# 可在此修改启动时的默认队伍名称和比分。
+LEFT_NAME = "London"
+RIGHT_NAME = "Manchester"
+LEFT_SCORE = 0
+RIGHT_SCORE = 0
+MATCH_TITLE = "Inter-School Competition"
+
+# 可自由选择任意 RGB 颜色，队伍文字会自动调整为黑色或白色。
+LEFT_COLOR = "#17456B"
+RIGHT_COLOR = "#8B302F"
+
+
+def contrasting_text_color(color):
+    """按 sRGB 相对亮度比较黑色与白色文字的对比度，选择较高者。"""
+    rgb = [int(color[i:i + 2], 16) / 255.0 for i in (1, 3, 5)]
+    linear = [
+        c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+        for c in rgb
+    ]
+    luminance = sum(channel * weight for channel, weight in
+                    zip(linear, (0.2126, 0.7152, 0.0722)))
+    black_contrast = (luminance + 0.05) / 0.05
+    white_contrast = 1.05 / (luminance + 0.05)
+    return "#000000" if black_contrast >= white_contrast else "#FFFFFF"
+
+
+
+MIN_PANEL_IMAGE_SIZE = (1920, 1600)
+PANEL_IMAGE_ASPECT_RATIO = (6, 5)
+
+
+class ImageRequirementsError(ValueError):
+    """图片宽高不足或长宽比不符合 6:5。"""
+    def __init__(self, size):
+        self.size = size
+        super().__init__(f"{size[0]}x{size[1]}")
+
+
+def load_panel_image(path):
+    """检查实际显示方向的图片尺寸及 6:5 比例，保留原图供各屏独立中心裁切。"""
+    with Image.open(path) as original:
+        source = ImageOps.exif_transpose(original)
+        width, height = source.size
+        min_w, min_h = MIN_PANEL_IMAGE_SIZE
+        ratio_w, ratio_h = PANEL_IMAGE_ASPECT_RATIO
+        # 使用整数交叉相乘，精确检验 6:5，避免浮点误差。
+        if (width < min_w or height < min_h or
+                width * ratio_h != height * ratio_w):
+            raise ImageRequirementsError(source.size)
+        # 保留完整像素资料，窗口变化时不会重复裁切、损失画面。
+        mode = "RGBA" if "A" in source.getbands() or "transparency" in source.info else "RGB"
+        return source.convert(mode)
+
+
+def fit_panel_image(image, width, height, background):
+    """等比缩放及居中裁切，精确覆盖整个面板；不拉伸、不留边。"""
+    fitted = ImageOps.fit(image, (width, height), Image.Resampling.LANCZOS,
+                          centering=(0.5, 0.5))
+    # 透明 PNG 的透明区域以原来设定的面板颜色填充。
+    if fitted.mode == "RGBA":
+        result = Image.new("RGBA", (width, height), background)
+        result.alpha_composite(fitted)
+        return result.convert("RGB")
+    return fitted.convert("RGB")
+
+
+LANGUAGE_NAMES = {'en': 'English',
+ 'zh-TW': '正體中文',
+ 'zh-CN': '简体中文',
+ 'ms': 'Bahasa Melayu',
+ 'id': 'Bahasa Indonesia',
+ 'fr': 'Français',
+ 'es': 'Español',
+ 'pt': 'Português',
+ 'fil': 'Filipino',
+ 'vi': 'Tiếng Việt',
+ 'th': 'ไทย',
+ 'my': 'မြန်မာ',
+ 'km': 'ខ្មែរ',
+ 'lo': 'ລາວ',
+ 'ar': 'العربية',
+ 'hi': 'हिन्दी',
+ 'bn': 'বাংলা',
+ 'ur': 'اردو'}
+
+TRANSLATIONS = {'en': {'control': 'Referee Control',
+        'audience': 'Audience Display',
+        'left_plus': 'Left +1',
+        'left_minus': 'Left -1',
+        'swap': 'Swap',
+        'reset': 'Reset Score',
+        'edit_names': 'Edit Teams',
+        'fullscreen': 'Fullscreen',
+        'right_minus': 'Right -1',
+        'right_plus': 'Right +1',
+        'start': 'Start Timer',
+        'pause': 'Pause Timer',
+        'reset_clock': 'Reset Timer',
+        'record': 'Record Game',
+        'settings': 'Match Settings',
+        'instructions': 'Instructions',
+        'language': 'Language',
+        'about': 'About',
+        'left_name': 'Left team name',
+        'right_name': 'Right team name',
+        'match_title': 'Match title',
+        'current_game': 'Current game',
+        'wins': 'Games won',
+        'game': 'Game {game}',
+        'ok': 'OK',
+        'cancel': 'Cancel',
+        'yes': 'Yes',
+        'no': 'No',
+        'tied': 'The scores are tied. No winner can be recorded.',
+        'confirm': 'Record {winner} as the winner of game {game}? Scores: {score}. The winner gains one game, scores reset and '
+                   'the next game begins.',
+        'invalid': 'Enter a title, a positive game number and non-negative win counts.',
+        'display_settings': 'Display Settings',
+        'display_error': 'Check Windows display settings.',
+        'direction': 'Left/right refer to the referee control screen.',
+        'single': 'Single-screen mode',
+        'help': 'Connect a laptop to an external monitor or TV and select Extend in Windows display settings. The referee and '
+                'audience see reversed scores synchronized in real time.',
+        'shortcuts': 'Keyboard shortcuts',
+        'developer': 'Developed by Whisker',
+        'email': 'Email',
+        'free': 'This software is provided free of charge.',
+        'rights': 'All rights reserved.',
+        'default_left': 'London',
+        'default_right': 'Manchester',
+        'default_title': 'Inter-School Competition'},
+ 'zh-TW': {'control': '裁判操作端',
+           'audience': '觀眾顯示端',
+           'left_plus': '左+1',
+           'left_minus': '左-1',
+           'swap': '交換',
+           'reset': '歸零',
+           'edit_names': '修改隊名',
+           'fullscreen': '全螢幕',
+           'right_minus': '右-1',
+           'right_plus': '右+1',
+           'start': '開始計時',
+           'pause': '暫停計時',
+           'reset_clock': '時間歸零',
+           'record': '記錄本局',
+           'settings': '比賽設定',
+           'instructions': '使用說明',
+           'language': '語言',
+           'about': '關於',
+           'left_name': '左隊名稱',
+           'right_name': '右隊名稱',
+           'match_title': '比賽名稱',
+           'current_game': '目前局數',
+           'wins': '勝局',
+           'game': '第 {game} 局',
+           'ok': '確定',
+           'cancel': '取消',
+           'yes': '是',
+           'no': '否',
+           'tied': '目前比分相同，無法確定本局勝方。',
+           'confirm': '確認第 {game} 局由 {winner} 獲勝？比分：{score}。確認後增加勝方勝局數、比分歸零並進入下一局。',
+           'invalid': '請輸入比賽名稱、正整數局數及非負整數勝局數。',
+           'display_settings': '顯示設定',
+           'display_error': '請檢查 Windows 顯示設定。',
+           'direction': '左右以裁判操作端為準。',
+           'single': '單螢幕模式',
+           'help': '請使用筆記型電腦，外接螢幕或電視機，並在 Windows 中選擇延伸顯示。裁判端和觀眾端比分反向排列，並即時同步。',
+           'shortcuts': '鍵盤快速鍵',
+           'developer': '由 Whisker 開發',
+           'email': '電子郵件',
+           'free': '本軟體完全免費。',
+           'rights': '保留所有權利。',
+           'default_left': '臺北',
+           'default_right': '高雄',
+           'default_title': '校際比賽'},
+ 'zh-CN': {'control': '裁判操作端',
+           'audience': '观众显示端',
+           'left_plus': '左+1',
+           'left_minus': '左-1',
+           'swap': '交换',
+           'reset': '归零',
+           'edit_names': '修改队名',
+           'fullscreen': '全屏',
+           'right_minus': '右-1',
+           'right_plus': '右+1',
+           'start': '计时开始',
+           'pause': '计时暂停',
+           'reset_clock': '时间归零',
+           'record': '记录本局',
+           'settings': '比赛设定',
+           'instructions': '使用说明',
+           'language': '语言',
+           'about': '关于',
+           'left_name': '左队名称',
+           'right_name': '右队名称',
+           'match_title': '比赛名称',
+           'current_game': '当前局数',
+           'wins': '赢局',
+           'game': '第 {game} 局',
+           'ok': '确定',
+           'cancel': '取消',
+           'yes': '是',
+           'no': '否',
+           'tied': '目前比分相同，不能确定本局胜方。',
+           'confirm': '确认第 {game} 局由 {winner} 获胜？比分：{score}。确认后增加胜方赢局数、比分归零并进入下一局。',
+           'invalid': '请输入比赛名称、正整数局数及非负整数赢局数。',
+           'display_settings': '显示设置',
+           'display_error': '请检查 Windows 显示设置。',
+           'direction': '左右以裁判操作端为准。',
+           'single': '单荧幕模式',
+           'help': '请使用手提电脑，外接荧幕或电视机，并在 Windows 中选择扩展显示。裁判端和观众端比分反向排列，并即时同步。',
+           'shortcuts': '键盘快捷键',
+           'developer': '由 Whisker 开发',
+           'email': '电子邮箱',
+           'free': '本软件完全免费。',
+           'rights': '保留所有权利。',
+           'default_left': '北京',
+           'default_right': '上海',
+           'default_title': '校际比赛'},
+ 'ms': {'control': 'Kawalan Pengadil',
+        'audience': 'Paparan Penonton',
+        'left_plus': 'Kiri +1',
+        'left_minus': 'Kiri -1',
+        'swap': 'Tukar',
+        'reset': 'Set Semula Skor',
+        'edit_names': 'Edit Pasukan',
+        'fullscreen': 'Skrin Penuh',
+        'right_minus': 'Kanan -1',
+        'right_plus': 'Kanan +1',
+        'start': 'Mula Masa',
+        'pause': 'Jeda Masa',
+        'reset_clock': 'Set Semula Masa',
+        'record': 'Rekod Set',
+        'settings': 'Tetapan Perlawanan',
+        'instructions': 'Panduan',
+        'language': 'Bahasa',
+        'about': 'Perihal',
+        'left_name': 'Nama pasukan kiri',
+        'right_name': 'Nama pasukan kanan',
+        'match_title': 'Nama perlawanan',
+        'current_game': 'Set semasa',
+        'wins': 'Set dimenangi',
+        'game': 'Set {game}',
+        'ok': 'OK',
+        'cancel': 'Batal',
+        'yes': 'Ya',
+        'no': 'Tidak',
+        'tied': 'Skor seri. Pemenang belum dapat ditentukan.',
+        'confirm': 'Sahkan {winner} menang set {game}? Skor: {score}. Tambah satu kemenangan, kosongkan skor dan mulakan set '
+                   'berikutnya.',
+        'invalid': 'Masukkan nama, nombor set positif dan bilangan kemenangan bukan negatif.',
+        'display_settings': 'Tetapan Paparan',
+        'display_error': 'Semak tetapan paparan Windows.',
+        'direction': 'Kiri/kanan berdasarkan skrin kawalan pengadil.',
+        'single': 'Mod satu skrin',
+        'help': 'Sambungkan komputer riba ke monitor atau TV dan pilih Extend dalam tetapan paparan Windows. Skor pengadil dan '
+                'penonton dipaparkan terbalik dan disegerakkan serta-merta.',
+        'shortcuts': 'Pintasan papan kekunci',
+        'developer': 'Dibangunkan oleh Whisker',
+        'email': 'E-mel',
+        'free': 'Perisian ini disediakan secara percuma.',
+        'rights': 'Hak cipta terpelihara.',
+        'default_left': 'Kuala Lumpur',
+        'default_right': 'Ipoh',
+        'default_title': 'Pertandingan Antara Sekolah'},
+ 'id': {'control': 'Kontrol Wasit',
+        'audience': 'Layar Penonton',
+        'left_plus': 'Kiri +1',
+        'left_minus': 'Kiri -1',
+        'swap': 'Tukar',
+        'reset': 'Atur Ulang Skor',
+        'edit_names': 'Edit Tim',
+        'fullscreen': 'Layar Penuh',
+        'right_minus': 'Kanan -1',
+        'right_plus': 'Kanan +1',
+        'start': 'Mulai Timer',
+        'pause': 'Jeda Timer',
+        'reset_clock': 'Atur Ulang Timer',
+        'record': 'Catat Gim',
+        'settings': 'Pengaturan Pertandingan',
+        'instructions': 'Petunjuk',
+        'language': 'Bahasa',
+        'about': 'Tentang',
+        'left_name': 'Nama tim kiri',
+        'right_name': 'Nama tim kanan',
+        'match_title': 'Nama pertandingan',
+        'current_game': 'Gim saat ini',
+        'wins': 'Gim dimenangkan',
+        'game': 'Gim {game}',
+        'ok': 'OK',
+        'cancel': 'Batal',
+        'yes': 'Ya',
+        'no': 'Tidak',
+        'tied': 'Skor seri. Pemenang belum dapat ditentukan.',
+        'confirm': 'Tetapkan {winner} sebagai pemenang gim {game}? Skor: {score}. Tambah kemenangan, reset skor, dan mulai gim '
+                   'berikutnya.',
+        'invalid': 'Masukkan nama, nomor gim positif, dan jumlah kemenangan tidak negatif.',
+        'display_settings': 'Pengaturan Tampilan',
+        'display_error': 'Periksa pengaturan tampilan Windows.',
+        'direction': 'Kiri/kanan berdasarkan layar kontrol wasit.',
+        'single': 'Mode satu layar',
+        'help': 'Hubungkan laptop ke monitor atau TV dan pilih Extend pada Windows. Skor kedua layar ditampilkan terbalik dan '
+                'tersinkronisasi secara langsung.',
+        'shortcuts': 'Pintasan keyboard',
+        'developer': 'Dikembangkan oleh Whisker',
+        'email': 'Email',
+        'free': 'Perangkat lunak ini disediakan secara gratis.',
+        'rights': 'Seluruh hak cipta dilindungi.',
+        'default_left': 'Jakarta',
+        'default_right': 'Surabaya',
+        'default_title': 'Kompetisi Antarsekolah'},
+ 'fr': {'control': 'Contrôle arbitre',
+        'audience': 'Écran public',
+        'left_plus': 'Gauche +1',
+        'left_minus': 'Gauche -1',
+        'swap': 'Inverser',
+        'reset': 'Réinitialiser',
+        'edit_names': 'Modifier équipes',
+        'fullscreen': 'Plein écran',
+        'right_minus': 'Droite -1',
+        'right_plus': 'Droite +1',
+        'start': 'Démarrer chrono',
+        'pause': 'Pause chrono',
+        'reset_clock': 'Réinit. chrono',
+        'record': 'Valider manche',
+        'settings': 'Paramètres du match',
+        'instructions': 'Mode d’emploi',
+        'language': 'Langue',
+        'about': 'À propos',
+        'left_name': 'Nom équipe gauche',
+        'right_name': 'Nom équipe droite',
+        'match_title': 'Nom du match',
+        'current_game': 'Manche actuelle',
+        'wins': 'Manches gagnées',
+        'game': 'Manche {game}',
+        'ok': 'OK',
+        'cancel': 'Annuler',
+        'yes': 'Oui',
+        'no': 'Non',
+        'tied': 'Égalité : aucun vainqueur ne peut être enregistré.',
+        'confirm': 'Valider {winner} comme vainqueur de la manche {game} ? Score : {score}. La victoire est ajoutée, le score '
+                   'remis à zéro et la manche suivante débute.',
+        'invalid': 'Saisissez un titre, un numéro de manche positif et des victoires non négatives.',
+        'display_settings': 'Paramètres d’affichage',
+        'display_error': 'Vérifiez les paramètres d’affichage Windows.',
+        'direction': 'Gauche/droite selon l’écran de contrôle de l’arbitre.',
+        'single': 'Mode écran unique',
+        'help': 'Reliez un ordinateur portable à un écran ou téléviseur et choisissez Étendre dans Windows. Les scores sont '
+                'inversés entre les deux écrans et synchronisés en temps réel.',
+        'shortcuts': 'Raccourcis clavier',
+        'developer': 'Développé par Whisker',
+        'email': 'E-mail',
+        'free': 'Ce logiciel est fourni gratuitement.',
+        'rights': 'Tous droits réservés.',
+        'default_left': 'Paris',
+        'default_right': 'Marseille',
+        'default_title': 'Compétition interscolaire'},
+ 'es': {'control': 'Control del árbitro',
+        'audience': 'Pantalla del público',
+        'left_plus': 'Izq. +1',
+        'left_minus': 'Izq. -1',
+        'swap': 'Intercambiar',
+        'reset': 'Reiniciar marcador',
+        'edit_names': 'Editar equipos',
+        'fullscreen': 'Pantalla completa',
+        'right_minus': 'Der. -1',
+        'right_plus': 'Der. +1',
+        'start': 'Iniciar reloj',
+        'pause': 'Pausar reloj',
+        'reset_clock': 'Reiniciar reloj',
+        'record': 'Registrar juego',
+        'settings': 'Ajustes del partido',
+        'instructions': 'Instrucciones',
+        'language': 'Idioma',
+        'about': 'Acerca de',
+        'left_name': 'Nombre equipo izquierdo',
+        'right_name': 'Nombre equipo derecho',
+        'match_title': 'Título del partido',
+        'current_game': 'Juego actual',
+        'wins': 'Juegos ganados',
+        'game': 'Juego {game}',
+        'ok': 'Aceptar',
+        'cancel': 'Cancelar',
+        'yes': 'Sí',
+        'no': 'No',
+        'tied': 'El marcador está empatado. No hay ganador.',
+        'confirm': '¿Registrar a {winner} como ganador del juego {game}? Marcador: {score}. Se suma una victoria, se reinicia el '
+                   'marcador y comienza el siguiente juego.',
+        'invalid': 'Introduzca un título, un número de juego positivo y victorias no negativas.',
+        'display_settings': 'Ajustes de pantalla',
+        'display_error': 'Revise los ajustes de pantalla de Windows.',
+        'direction': 'Izquierda/derecha según la pantalla de control del árbitro.',
+        'single': 'Modo de una pantalla',
+        'help': 'Conecte un portátil a un monitor o televisor y seleccione Extender en Windows. Los marcadores se muestran '
+                'invertidos y se sincronizan en tiempo real.',
+        'shortcuts': 'Atajos de teclado',
+        'developer': 'Desarrollado por Whisker',
+        'email': 'Correo electrónico',
+        'free': 'Este software se proporciona gratuitamente.',
+        'rights': 'Todos los derechos reservados.',
+        'default_left': 'Madrid',
+        'default_right': 'Barcelona',
+        'default_title': 'Competición interescolar'},
+ 'pt': {'control': 'Controle do árbitro',
+        'audience': 'Tela do público',
+        'left_plus': 'Esq. +1',
+        'left_minus': 'Esq. -1',
+        'swap': 'Trocar',
+        'reset': 'Zerar placar',
+        'edit_names': 'Editar equipes',
+        'fullscreen': 'Tela cheia',
+        'right_minus': 'Dir. -1',
+        'right_plus': 'Dir. +1',
+        'start': 'Iniciar cronômetro',
+        'pause': 'Pausar cronômetro',
+        'reset_clock': 'Zerar cronômetro',
+        'record': 'Registrar jogo',
+        'settings': 'Configurar partida',
+        'instructions': 'Instruções',
+        'language': 'Idioma',
+        'about': 'Sobre',
+        'left_name': 'Nome da equipe esquerda',
+        'right_name': 'Nome da equipe direita',
+        'match_title': 'Título da partida',
+        'current_game': 'Jogo atual',
+        'wins': 'Jogos vencidos',
+        'game': 'Jogo {game}',
+        'ok': 'OK',
+        'cancel': 'Cancelar',
+        'yes': 'Sim',
+        'no': 'Não',
+        'tied': 'Placar empatado. Não há vencedor.',
+        'confirm': 'Registrar {winner} como vencedor do jogo {game}? Placar: {score}. Soma uma vitória, zera o placar e inicia o '
+                   'próximo jogo.',
+        'invalid': 'Informe um título, número de jogo positivo e vitórias não negativas.',
+        'display_settings': 'Configurações de tela',
+        'display_error': 'Verifique as configurações de tela do Windows.',
+        'direction': 'Esquerda/direita conforme a tela de controle do árbitro.',
+        'single': 'Modo de tela única',
+        'help': 'Conecte um notebook a um monitor ou TV e selecione Estender no Windows. Os placares aparecem invertidos e são '
+                'sincronizados em tempo real.',
+        'shortcuts': 'Atalhos de teclado',
+        'developer': 'Desenvolvido por Whisker',
+        'email': 'E-mail',
+        'free': 'Este software é fornecido gratuitamente.',
+        'rights': 'Todos os direitos reservados.',
+        'default_left': 'Lisboa',
+        'default_right': 'Porto',
+        'default_title': 'Competição interescolar'},
+ 'fil': {'control': 'Kontrol ng Referee',
+         'audience': 'Display ng Manonood',
+         'left_plus': 'Kaliwa +1',
+         'left_minus': 'Kaliwa -1',
+         'swap': 'Pagpalitin',
+         'reset': 'I-reset ang Iskor',
+         'edit_names': 'Baguhin ang Koponan',
+         'fullscreen': 'Buong Screen',
+         'right_minus': 'Kanan -1',
+         'right_plus': 'Kanan +1',
+         'start': 'Simulan ang Oras',
+         'pause': 'I-pause ang Oras',
+         'reset_clock': 'I-reset ang Oras',
+         'record': 'Itala ang Laro',
+         'settings': 'Mga Setting ng Laban',
+         'instructions': 'Mga Tagubilin',
+         'language': 'Wika',
+         'about': 'Tungkol',
+         'left_name': 'Pangalan ng kaliwang koponan',
+         'right_name': 'Pangalan ng kanang koponan',
+         'match_title': 'Pamagat ng laban',
+         'current_game': 'Kasalukuyang laro',
+         'wins': 'Mga panalo',
+         'game': 'Laro {game}',
+         'ok': 'OK',
+         'cancel': 'Kanselahin',
+         'yes': 'Oo',
+         'no': 'Hindi',
+         'tied': 'Tabla ang iskor. Wala pang panalo.',
+         'confirm': 'Itala si {winner} bilang nanalo sa laro {game}? Iskor: {score}. Magdagdag ng panalo, i-reset ang iskor at '
+                    'simulan ang susunod na laro.',
+         'invalid': 'Maglagay ng pamagat, positibong numero ng laro at di-negatibong bilang ng panalo.',
+         'display_settings': 'Mga Setting ng Display',
+         'display_error': 'Suriin ang display settings ng Windows.',
+         'direction': 'Kaliwa/kanan ayon sa control screen ng referee.',
+         'single': 'Isang screen',
+         'help': 'Ikonekta ang laptop sa monitor o TV at piliin ang Extend sa Windows. Magkabaligtad ang mga iskor sa dalawang '
+                 'screen at sabay na naa-update.',
+         'shortcuts': 'Mga shortcut sa keyboard',
+         'developer': 'Binuo ni Whisker',
+         'email': 'Email',
+         'free': 'Ang software na ito ay libre.',
+         'rights': 'Nakalaan ang lahat ng karapatan.',
+         'default_left': 'Maynila',
+         'default_right': 'Lungsod ng Cebu',
+         'default_title': 'Paligsahan ng mga Paaralan'},
+ 'vi': {'control': 'Điều khiển trọng tài',
+        'audience': 'Màn hình khán giả',
+        'left_plus': 'Trái +1',
+        'left_minus': 'Trái -1',
+        'swap': 'Đổi bên',
+        'reset': 'Đặt lại điểm',
+        'edit_names': 'Sửa tên đội',
+        'fullscreen': 'Toàn màn hình',
+        'right_minus': 'Phải -1',
+        'right_plus': 'Phải +1',
+        'start': 'Bắt đầu giờ',
+        'pause': 'Tạm dừng giờ',
+        'reset_clock': 'Đặt lại giờ',
+        'record': 'Ghi nhận ván',
+        'settings': 'Cài đặt trận đấu',
+        'instructions': 'Hướng dẫn',
+        'language': 'Ngôn ngữ',
+        'about': 'Giới thiệu',
+        'left_name': 'Tên đội bên trái',
+        'right_name': 'Tên đội bên phải',
+        'match_title': 'Tên trận đấu',
+        'current_game': 'Ván hiện tại',
+        'wins': 'Ván thắng',
+        'game': 'Ván {game}',
+        'ok': 'OK',
+        'cancel': 'Hủy',
+        'yes': 'Có',
+        'no': 'Không',
+        'tied': 'Điểm hòa. Chưa thể xác định đội thắng.',
+        'confirm': 'Xác nhận {winner} thắng ván {game}? Điểm: {score}. Tăng số ván thắng, đặt lại điểm và sang ván tiếp theo.',
+        'invalid': 'Nhập tên, số ván nguyên dương và số ván thắng không âm.',
+        'display_settings': 'Cài đặt hiển thị',
+        'display_error': 'Kiểm tra cài đặt hiển thị Windows.',
+        'direction': 'Trái/phải theo màn hình điều khiển trọng tài.',
+        'single': 'Chế độ một màn hình',
+        'help': 'Kết nối máy tính xách tay với màn hình hoặc TV rồi chọn mở rộng màn hình trong Windows. Điểm hai màn hình đảo '
+                'bên và đồng bộ tức thì.',
+        'shortcuts': 'Phím tắt',
+        'developer': 'Phát triển bởi Whisker',
+        'email': 'Email',
+        'free': 'Phần mềm này được cung cấp miễn phí.',
+        'rights': 'Bảo lưu mọi quyền.',
+        'default_left': 'Hà Nội',
+        'default_right': 'Thành phố Hồ Chí Minh',
+        'default_title': 'Giải đấu liên trường'},
+ 'th': {'control': 'หน้าควบคุมกรรมการ',
+        'audience': 'หน้าจอผู้ชม',
+        'left_plus': 'ซ้าย +1',
+        'left_minus': 'ซ้าย -1',
+        'swap': 'สลับ',
+        'reset': 'ล้างคะแนน',
+        'edit_names': 'แก้ชื่อทีม',
+        'fullscreen': 'เต็มจอ',
+        'right_minus': 'ขวา -1',
+        'right_plus': 'ขวา +1',
+        'start': 'เริ่มจับเวลา',
+        'pause': 'พักเวลา',
+        'reset_clock': 'ล้างเวลา',
+        'record': 'บันทึกเกม',
+        'settings': 'ตั้งค่าการแข่งขัน',
+        'instructions': 'วิธีใช้',
+        'language': 'ภาษา',
+        'about': 'เกี่ยวกับ',
+        'left_name': 'ชื่อทีมซ้าย',
+        'right_name': 'ชื่อทีมขวา',
+        'match_title': 'ชื่อการแข่งขัน',
+        'current_game': 'เกมปัจจุบัน',
+        'wins': 'เกมที่ชนะ',
+        'game': 'เกมที่ {game}',
+        'ok': 'ตกลง',
+        'cancel': 'ยกเลิก',
+        'yes': 'ใช่',
+        'no': 'ไม่',
+        'tied': 'คะแนนเสมอกัน ยังระบุผู้ชนะไม่ได้',
+        'confirm': 'ยืนยันให้ {winner} ชนะเกมที่ {game} หรือไม่? คะแนน: {score} เพิ่มชัยชนะ ล้างคะแนน และเริ่มเกมถัดไป',
+        'invalid': 'กรอกชื่อ เกมเป็นจำนวนเต็มบวก และจำนวนเกมที่ชนะไม่ติดลบ',
+        'display_settings': 'ตั้งค่าจอภาพ',
+        'display_error': 'ตรวจสอบการตั้งค่าจอภาพ Windows',
+        'direction': 'ซ้ายและขวาอ้างอิงจากหน้าควบคุมกรรมการ',
+        'single': 'โหมดจอเดียว',
+        'help': 'เชื่อมต่อแล็ปท็อปกับจอภาพหรือทีวีแล้วเลือกขยายจอใน Windows คะแนนสองจอจะสลับด้านและซิงค์ทันที',
+        'shortcuts': 'แป้นลัด',
+        'developer': 'พัฒนาโดย Whisker',
+        'email': 'อีเมล',
+        'free': 'ซอฟต์แวร์นี้ให้ใช้ฟรี',
+        'rights': 'สงวนลิขสิทธิ์',
+        'default_left': 'กรุงเทพฯ',
+        'default_right': 'เชียงใหม่',
+        'default_title': 'การแข่งขันระหว่างโรงเรียน'},
+ 'my': {'control': 'ဒိုင်လူကြီး ထိန်းချုပ်မှု',
+        'audience': 'ပရိသတ် မျက်နှာပြင်',
+        'left_plus': 'ဘယ် +1',
+        'left_minus': 'ဘယ် -1',
+        'swap': 'လဲလှယ်',
+        'reset': 'ရမှတ် ပြန်စ',
+        'edit_names': 'အသင်းအမည် ပြင်ရန်',
+        'fullscreen': 'မျက်နှာပြင်အပြည့်',
+        'right_minus': 'ညာ -1',
+        'right_plus': 'ညာ +1',
+        'start': 'အချိန် စတင်',
+        'pause': 'အချိန် ခေတ္တရပ်',
+        'reset_clock': 'အချိန် ပြန်စ',
+        'record': 'ပွဲ မှတ်တမ်းတင်',
+        'settings': 'ပွဲ ဆက်တင်',
+        'instructions': 'အသုံးပြုနည်း',
+        'language': 'ဘာသာစကား',
+        'about': 'အကြောင်း',
+        'left_name': 'ဘယ်အသင်း အမည်',
+        'right_name': 'ညာအသင်း အမည်',
+        'match_title': 'ပြိုင်ပွဲ အမည်',
+        'current_game': 'လက်ရှိပွဲ',
+        'wins': 'အနိုင်ရပွဲ',
+        'game': 'ပွဲ {game}',
+        'ok': 'အတည်ပြု',
+        'cancel': 'ပယ်ဖျက်',
+        'yes': 'ဟုတ်ကဲ့',
+        'no': 'မဟုတ်ပါ',
+        'tied': 'ရမှတ်တူနေ၍ အနိုင်ရသူ မသတ်မှတ်နိုင်ပါ။',
+        'confirm': 'ပွဲ {game} တွင် {winner} အနိုင်ရကြောင်း အတည်ပြုမလား။ ရမှတ် {score}။ အနိုင်ပွဲတိုး၍ ရမှတ်ပြန်စပြီး '
+                   'နောက်ပွဲစပါမည်။',
+        'invalid': 'အမည်၊ အပေါင်းကိန်း ပွဲနံပါတ်နှင့် အနုတ်မဟုတ်သော အနိုင်ပွဲအရေအတွက် ထည့်ပါ။',
+        'display_settings': 'မျက်နှာပြင် ဆက်တင်',
+        'display_error': 'Windows မျက်နှာပြင် ဆက်တင်ကို စစ်ဆေးပါ။',
+        'direction': 'ဘယ်/ညာသည် ဒိုင်လူကြီး ထိန်းချုပ်မျက်နှာပြင်အတိုင်း ဖြစ်သည်။',
+        'single': 'မျက်နှာပြင်တစ်ခု',
+        'help': 'လက်ပ်တော့ကို မော်နီတာ သို့မဟုတ် တီဗီနှင့် ချိတ်ဆက်ပြီး Windows တွင် Extend ကို ရွေးပါ။ မျက်နှာပြင်နှစ်ခု၏ '
+                'ရမှတ်များ ဆန့်ကျင်ဘက် အစီအစဉ်ဖြင့် တစ်ပြိုင်နက် ပြောင်းလဲပါမည်။',
+        'shortcuts': 'ကီးဘုတ် ဖြတ်လမ်း',
+        'developer': 'Whisker မှ ဖန်တီးသည်',
+        'email': 'အီးမေးလ်',
+        'free': 'ဤဆော့ဖ်ဝဲကို အခမဲ့ အသုံးပြုနိုင်ပါသည်။',
+        'rights': 'မူပိုင်ခွင့်အားလုံး ရယူထားသည်။',
+        'default_left': 'ရန်ကုန်',
+        'default_right': 'မန္တလေး',
+        'default_title': 'ကျောင်းအချင်းချင်း ပြိုင်ပွဲ'},
+ 'km': {'control': 'ការគ្រប់គ្រងអាជ្ញាកណ្ដាល',
+        'audience': 'អេក្រង់ទស្សនិកជន',
+        'left_plus': 'ឆ្វេង +1',
+        'left_minus': 'ឆ្វេង -1',
+        'swap': 'ប្ដូរខាង',
+        'reset': 'កំណត់ពិន្ទុឡើងវិញ',
+        'edit_names': 'កែឈ្មោះក្រុម',
+        'fullscreen': 'ពេញអេក្រង់',
+        'right_minus': 'ស្ដាំ -1',
+        'right_plus': 'ស្ដាំ +1',
+        'start': 'ចាប់ផ្ដើមម៉ោង',
+        'pause': 'ផ្អាកម៉ោង',
+        'reset_clock': 'កំណត់ម៉ោងឡើងវិញ',
+        'record': 'កត់ត្រាវគ្គ',
+        'settings': 'កំណត់ការប្រកួត',
+        'instructions': 'របៀបប្រើ',
+        'language': 'ភាសា',
+        'about': 'អំពី',
+        'left_name': 'ឈ្មោះក្រុមឆ្វេង',
+        'right_name': 'ឈ្មោះក្រុមស្ដាំ',
+        'match_title': 'ឈ្មោះការប្រកួត',
+        'current_game': 'វគ្គបច្ចុប្បន្ន',
+        'wins': 'វគ្គឈ្នះ',
+        'game': 'វគ្គ {game}',
+        'ok': 'យល់ព្រម',
+        'cancel': 'បោះបង់',
+        'yes': 'បាទ/ចាស',
+        'no': 'ទេ',
+        'tied': 'ពិន្ទុស្មើគ្នា មិនអាចកំណត់អ្នកឈ្នះបានទេ។',
+        'confirm': 'បញ្ជាក់ថា {winner} ឈ្នះវគ្គ {game} ឬ? ពិន្ទុ៖ {score}។ បន្ថែមវគ្គឈ្នះ កំណត់ពិន្ទុសូន្យ '
+                   'និងចាប់ផ្ដើមវគ្គបន្ទាប់។',
+        'invalid': 'បញ្ចូលឈ្មោះ លេខវគ្គវិជ្ជមាន និងចំនួនវគ្គឈ្នះមិនអវិជ្ជមាន។',
+        'display_settings': 'ការកំណត់អេក្រង់',
+        'display_error': 'សូមពិនិត្យការកំណត់អេក្រង់ Windows។',
+        'direction': 'ឆ្វេង/ស្ដាំ សំដៅលើអេក្រង់គ្រប់គ្រងអាជ្ញាកណ្ដាល។',
+        'single': 'របៀបអេក្រង់តែមួយ',
+        'help': 'ភ្ជាប់កុំព្យូទ័រយួរដៃទៅអេក្រង់ ឬទូរទស្សន៍ ហើយជ្រើស Extend ក្នុង Windows។ ពិន្ទុនៅអេក្រង់ទាំងពីរប្ដូរខាង '
+                'និងធ្វើបច្ចុប្បន្នភាពភ្លាមៗ។',
+        'shortcuts': 'គ្រាប់ចុចផ្លូវកាត់',
+        'developer': 'បង្កើតដោយ Whisker',
+        'email': 'អ៊ីមែល',
+        'free': 'កម្មវិធីនេះផ្ដល់ជូនដោយឥតគិតថ្លៃ។',
+        'rights': 'រក្សាសិទ្ធិគ្រប់យ៉ាង។',
+        'default_left': 'ភ្នំពេញ',
+        'default_right': 'សៀមរាប',
+        'default_title': 'ការប្រកួតអន្តរសាលា'},
+ 'lo': {'control': 'ຄວບຄຸມກຳມະການ',
+        'audience': 'ຈໍຜູ້ຊົມ',
+        'left_plus': 'ຊ້າຍ +1',
+        'left_minus': 'ຊ້າຍ -1',
+        'swap': 'ສະຫຼັບ',
+        'reset': 'ລ້າງຄະແນນ',
+        'edit_names': 'ແກ້ຊື່ທີມ',
+        'fullscreen': 'ເຕັມຈໍ',
+        'right_minus': 'ຂວາ -1',
+        'right_plus': 'ຂວາ +1',
+        'start': 'ເລີ່ມຈັບເວລາ',
+        'pause': 'ຢຸດເວລາຊົ່ວຄາວ',
+        'reset_clock': 'ລ້າງເວລາ',
+        'record': 'ບັນທຶກເກມ',
+        'settings': 'ຕັ້ງຄ່າການແຂ່ງຂັນ',
+        'instructions': 'ວິທີໃຊ້',
+        'language': 'ພາສາ',
+        'about': 'ກ່ຽວກັບ',
+        'left_name': 'ຊື່ທີມຊ້າຍ',
+        'right_name': 'ຊື່ທີມຂວາ',
+        'match_title': 'ຊື່ການແຂ່ງຂັນ',
+        'current_game': 'ເກມປັດຈຸບັນ',
+        'wins': 'ເກມທີ່ຊະນະ',
+        'game': 'ເກມ {game}',
+        'ok': 'ຕົກລົງ',
+        'cancel': 'ຍົກເລີກ',
+        'yes': 'ແມ່ນ',
+        'no': 'ບໍ່',
+        'tied': 'ຄະແນນສະເໝີ ຍັງບໍ່ມີຜູ້ຊະນະ.',
+        'confirm': 'ຢືນຢັນໃຫ້ {winner} ຊະນະເກມ {game} ບໍ? ຄະແນນ {score}. ເພີ່ມໄຊຊະນະ ລ້າງຄະແນນ ແລະເລີ່ມເກມຖັດໄປ.',
+        'invalid': 'ປ້ອນຊື່ ເລກເກມທີ່ເປັນບວກ ແລະຈຳນວນເກມຊະນະທີ່ບໍ່ຕິດລົບ.',
+        'display_settings': 'ຕັ້ງຄ່າຈໍ',
+        'display_error': 'ກວດສອບການຕັ້ງຄ່າຈໍ Windows.',
+        'direction': 'ຊ້າຍ/ຂວາອີງຕາມຈໍຄວບຄຸມກຳມະການ.',
+        'single': 'ໂໝດຈໍດຽວ',
+        'help': 'ເຊື່ອມໂນ້ດບຸກກັບຈໍ ຫຼື ໂທລະທັດ ແລະເລືອກ Extend ໃນ Windows. ຄະແນນສອງຈໍສະຫຼັບດ້ານແລະອັບເດດພ້ອມກັນ.',
+        'shortcuts': 'ປຸ່ມລັດ',
+        'developer': 'ພັດທະນາໂດຍ Whisker',
+        'email': 'ອີເມວ',
+        'free': 'ຊອບແວນີ້ໃຊ້ໄດ້ຟຣີ.',
+        'rights': 'ສະຫງວນລິຂະສິດທັງໝົດ.',
+        'default_left': 'ວຽງຈັນ',
+        'default_right': 'ສະຫວັນນະເຂດ',
+        'default_title': 'ການແຂ່ງຂັນລະຫວ່າງໂຮງຮຽນ'},
+ 'ar': {'control': 'تحكم الحكم',
+        'audience': 'شاشة الجمهور',
+        'left_plus': 'يسار +1',
+        'left_minus': 'يسار -1',
+        'swap': 'تبديل',
+        'reset': 'تصفير النقاط',
+        'edit_names': 'تعديل الفرق',
+        'fullscreen': 'ملء الشاشة',
+        'right_minus': 'يمين -1',
+        'right_plus': 'يمين +1',
+        'start': 'بدء المؤقت',
+        'pause': 'إيقاف مؤقت',
+        'reset_clock': 'تصفير الوقت',
+        'record': 'تسجيل الجولة',
+        'settings': 'إعدادات المباراة',
+        'instructions': 'التعليمات',
+        'language': 'اللغة',
+        'about': 'حول',
+        'left_name': 'اسم الفريق الأيسر',
+        'right_name': 'اسم الفريق الأيمن',
+        'match_title': 'اسم المباراة',
+        'current_game': 'الجولة الحالية',
+        'wins': 'الجولات الفائزة',
+        'game': 'الجولة {game}',
+        'ok': 'موافق',
+        'cancel': 'إلغاء',
+        'yes': 'نعم',
+        'no': 'لا',
+        'tied': 'النتيجة متعادلة ولا يمكن تحديد الفائز.',
+        'confirm': 'هل تسجل {winner} فائزًا بالجولة {game}؟ النتيجة: {score}. يضاف فوز وتُصفّر النقاط وتبدأ الجولة التالية.',
+        'invalid': 'أدخل الاسم ورقم جولة موجبًا وعدد انتصارات غير سالب.',
+        'display_settings': 'إعدادات العرض',
+        'display_error': 'تحقق من إعدادات العرض في Windows.',
+        'direction': 'اليسار واليمين حسب شاشة تحكم الحكم.',
+        'single': 'وضع شاشة واحدة',
+        'help': 'صل الحاسوب المحمول بشاشة أو تلفاز واختر توسيع العرض في Windows. تظهر النتائج بترتيب معكوس على الشاشتين وتتزامن '
+                'فورًا.',
+        'shortcuts': 'اختصارات لوحة المفاتيح',
+        'developer': 'طوّره Whisker',
+        'email': 'البريد الإلكتروني',
+        'free': 'يُقدَّم هذا البرنامج مجانًا.',
+        'rights': 'جميع الحقوق محفوظة.',
+        'default_left': 'الرياض',
+        'default_right': 'جدة',
+        'default_title': 'مسابقة بين المدارس'},
+ 'hi': {'control': 'रेफरी नियंत्रण',
+        'audience': 'दर्शक स्क्रीन',
+        'left_plus': 'बायाँ +1',
+        'left_minus': 'बायाँ -1',
+        'swap': 'बदलें',
+        'reset': 'स्कोर रीसेट',
+        'edit_names': 'टीम नाम बदलें',
+        'fullscreen': 'पूर्ण स्क्रीन',
+        'right_minus': 'दायाँ -1',
+        'right_plus': 'दायाँ +1',
+        'start': 'समय शुरू',
+        'pause': 'समय रोकें',
+        'reset_clock': 'समय रीसेट',
+        'record': 'गेम दर्ज करें',
+        'settings': 'मैच सेटिंग',
+        'instructions': 'निर्देश',
+        'language': 'भाषा',
+        'about': 'परिचय',
+        'left_name': 'बाईं टीम का नाम',
+        'right_name': 'दाईं टीम का नाम',
+        'match_title': 'मैच का नाम',
+        'current_game': 'वर्तमान गेम',
+        'wins': 'जीते गए गेम',
+        'game': 'गेम {game}',
+        'ok': 'ठीक',
+        'cancel': 'रद्द करें',
+        'yes': 'हाँ',
+        'no': 'नहीं',
+        'tied': 'स्कोर बराबर है। विजेता तय नहीं किया जा सकता।',
+        'confirm': 'गेम {game} का विजेता {winner} है? स्कोर: {score}। जीत जोड़ें, स्कोर रीसेट करें और अगला गेम शुरू करें।',
+        'invalid': 'नाम, धनात्मक गेम संख्या और गैर-ऋणात्मक जीत संख्या दर्ज करें।',
+        'display_settings': 'डिस्प्ले सेटिंग',
+        'display_error': 'Windows की डिस्प्ले सेटिंग जाँचें।',
+        'direction': 'बायाँ/दायाँ रेफरी की नियंत्रण स्क्रीन के अनुसार है।',
+        'single': 'एक स्क्रीन मोड',
+        'help': 'लैपटॉप को मॉनिटर या टीवी से जोड़ें और Windows में Extend चुनें। दोनों स्क्रीन पर स्कोर उलटे क्रम में और तुरंत '
+                'सिंक होते हैं।',
+        'shortcuts': 'कीबोर्ड शॉर्टकट',
+        'developer': 'Whisker द्वारा विकसित',
+        'email': 'ईमेल',
+        'free': 'यह सॉफ्टवेयर निःशुल्क उपलब्ध है।',
+        'rights': 'सर्वाधिकार सुरक्षित।',
+        'default_left': 'नई दिल्ली',
+        'default_right': 'मुंबई',
+        'default_title': 'अंतर-विद्यालय प्रतियोगिता'},
+ 'bn': {'control': 'রেফারি নিয়ন্ত্রণ',
+        'audience': 'দর্শকের স্ক্রিন',
+        'left_plus': 'বাম +1',
+        'left_minus': 'বাম -1',
+        'swap': 'বদল',
+        'reset': 'স্কোর রিসেট',
+        'edit_names': 'দলের নাম বদল',
+        'fullscreen': 'পূর্ণ স্ক্রিন',
+        'right_minus': 'ডান -1',
+        'right_plus': 'ডান +1',
+        'start': 'সময় শুরু',
+        'pause': 'সময় বিরতি',
+        'reset_clock': 'সময় রিসেট',
+        'record': 'গেম রেকর্ড',
+        'settings': 'ম্যাচ সেটিংস',
+        'instructions': 'নির্দেশনা',
+        'language': 'ভাষা',
+        'about': 'সম্পর্কে',
+        'left_name': 'বাম দলের নাম',
+        'right_name': 'ডান দলের নাম',
+        'match_title': 'ম্যাচের নাম',
+        'current_game': 'বর্তমান গেম',
+        'wins': 'জয়ী গেম',
+        'game': 'গেম {game}',
+        'ok': 'ঠিক আছে',
+        'cancel': 'বাতিল',
+        'yes': 'হ্যাঁ',
+        'no': 'না',
+        'tied': 'স্কোর সমান। বিজয়ী নির্ধারণ করা যায়নি।',
+        'confirm': 'গেম {game} এ {winner} কে বিজয়ী হিসেবে রেকর্ড করবেন? স্কোর: {score}। জয় যোগ করে স্কোর রিসেট ও পরের গেম শুরু '
+                   'হবে।',
+        'invalid': 'নাম, ধনাত্মক গেম সংখ্যা এবং অঋণাত্মক জয়ের সংখ্যা লিখুন।',
+        'display_settings': 'ডিসপ্লে সেটিংস',
+        'display_error': 'Windows ডিসপ্লে সেটিংস পরীক্ষা করুন।',
+        'direction': 'বাম/ডান রেফারির নিয়ন্ত্রণ স্ক্রিন অনুযায়ী।',
+        'single': 'এক স্ক্রিন মোড',
+        'help': 'ল্যাপটপের সঙ্গে মনিটর বা টিভি সংযোগ করে Windows-এ Extend নির্বাচন করুন। দুই স্ক্রিনে স্কোর বিপরীত ক্রমে দেখায় '
+                'এবং সঙ্গে সঙ্গে সিঙ্ক হয়।',
+        'shortcuts': 'কীবোর্ড শর্টকাট',
+        'developer': 'Whisker-এর তৈরি',
+        'email': 'ইমেইল',
+        'free': 'এই সফটওয়্যারটি বিনামূল্যে দেওয়া হয়।',
+        'rights': 'সর্বস্বত্ব সংরক্ষিত।',
+        'default_left': 'ঢাকা',
+        'default_right': 'চট্টগ্রাম',
+        'default_title': 'আন্তঃস্কুল প্রতিযোগিতা'},
+ 'ur': {'control': 'ریفری کنٹرول',
+        'audience': 'تماشائیوں کی اسکرین',
+        'left_plus': 'بائیں +1',
+        'left_minus': 'بائیں -1',
+        'swap': 'تبدیل کریں',
+        'reset': 'اسکور صفر کریں',
+        'edit_names': 'ٹیم کے نام بدلیں',
+        'fullscreen': 'پوری اسکرین',
+        'right_minus': 'دائیں -1',
+        'right_plus': 'دائیں +1',
+        'start': 'وقت شروع',
+        'pause': 'وقت روکیں',
+        'reset_clock': 'وقت صفر کریں',
+        'record': 'گیم درج کریں',
+        'settings': 'میچ کی ترتیبات',
+        'instructions': 'ہدایات',
+        'language': 'زبان',
+        'about': 'تعارف',
+        'left_name': 'بائیں ٹیم کا نام',
+        'right_name': 'دائیں ٹیم کا نام',
+        'match_title': 'میچ کا نام',
+        'current_game': 'موجودہ گیم',
+        'wins': 'جیتی ہوئی گیمز',
+        'game': 'گیم {game}',
+        'ok': 'ٹھیک ہے',
+        'cancel': 'منسوخ',
+        'yes': 'ہاں',
+        'no': 'نہیں',
+        'tied': 'اسکور برابر ہے، فاتح مقرر نہیں کیا جا سکتا۔',
+        'confirm': 'کیا گیم {game} میں {winner} کو فاتح درج کریں؟ اسکور: {score}۔ ایک جیت شامل کرکے اسکور صفر ہوگا اور اگلی گیم '
+                   'شروع ہوگی۔',
+        'invalid': 'نام، مثبت گیم نمبر اور غیر منفی جیت کی تعداد درج کریں۔',
+        'display_settings': 'ڈسپلے کی ترتیبات',
+        'display_error': 'Windows کی ڈسپلے ترتیبات چیک کریں۔',
+        'direction': 'بائیں اور دائیں ریفری کی کنٹرول اسکرین کے مطابق ہیں۔',
+        'single': 'ایک اسکرین موڈ',
+        'help': 'لیپ ٹاپ کو مانیٹر یا ٹی وی سے جوڑیں اور Windows میں Extend منتخب کریں۔ دونوں اسکرینوں پر اسکور الٹی ترتیب میں '
+                'اور فوری مطابقت کے ساتھ دکھائی دیتے ہیں۔',
+        'shortcuts': 'کی بورڈ شارٹ کٹس',
+        'developer': 'Whisker کا تیار کردہ',
+        'email': 'ای میل',
+        'free': 'یہ سافٹ ویئر مفت فراہم کیا جاتا ہے۔',
+        'rights': 'جملہ حقوق محفوظ ہیں۔',
+        'default_left': 'کراچی',
+        'default_right': 'لاہور',
+        'default_title': 'بین المدارس مقابلہ'}}
+
+EXIT_FULLSCREEN = {'en': 'Exit Fullscreen',
+ 'zh-TW': '退出全螢幕',
+ 'zh-CN': '退出全屏',
+ 'ms': 'Keluar Skrin Penuh',
+ 'id': 'Keluar layar penuh',
+ 'fr': 'Quitter le plein écran',
+ 'es': 'Salir de pantalla completa',
+ 'pt': 'Sair da tela cheia',
+ 'fil': 'Lumabas sa buong screen',
+ 'vi': 'Thoát toàn màn hình',
+ 'th': 'ออกจากเต็มจอ',
+ 'my': 'မျက်နှာပြင်အပြည့်မှ ထွက်ရန်',
+ 'km': 'ចាកចេញពីពេញអេក្រង់',
+ 'lo': 'ອອກຈາກເຕັມຈໍ',
+ 'ar': 'الخروج من ملء الشاشة',
+ 'hi': 'पूर्ण स्क्रीन से बाहर',
+ 'bn': 'পূর্ণ স্ক্রিন থেকে বের হন',
+ 'ur': 'پوری اسکرین سے باہر'}
+for _code, _label in EXIT_FULLSCREEN.items():
+    TRANSLATIONS[_code]["exit_fullscreen"] = _label
+
+LANGUAGE_CONFIRM = {'en': 'Switch language to {language}?',
+ 'zh-TW': '確定要切換語言為「{language}」嗎？',
+ 'zh-CN': '确定要切换语言为“{language}”吗？',
+ 'ms': 'Tukar bahasa kepada {language}?',
+ 'id': 'Ubah bahasa ke {language}?',
+ 'fr': 'Changer la langue en {language} ?',
+ 'es': '¿Cambiar el idioma a {language}?',
+ 'pt': 'Alterar o idioma para {language}?',
+ 'fil': 'Palitan ang wika sa {language}?',
+ 'vi': 'Chuyển ngôn ngữ sang {language}?',
+ 'th': 'เปลี่ยนภาษาเป็น {language} หรือไม่?',
+ 'my': 'ဘာသာစကားကို {language} သို့ ပြောင်းမလား။',
+ 'km': 'ប្ដូរភាសាទៅជា {language} ឬ?',
+ 'lo': 'ປ່ຽນພາສາເປັນ {language} ບໍ?',
+ 'ar': 'هل تريد تغيير اللغة إلى {language}؟',
+ 'hi': 'भाषा को {language} में बदलें?',
+ 'bn': 'ভাষা {language} এ পরিবর্তন করবেন?',
+ 'ur': 'کیا زبان {language} میں تبدیل کریں؟'}
+for _code, _message in LANGUAGE_CONFIRM.items():
+    TRANSLATIONS[_code]["confirm_language"] = _message
+
+# “队伍面板颜色”支持原有的全部 18 种语言。
+TEAM_COLOR_LABELS = {
+    "en": "Team panel color",
+    "zh-TW": "隊伍面板顏色",
+    "zh-CN": "队伍面板颜色",
+    "ms": "Warna panel pasukan",
+    "id": "Warna panel tim",
+    "fr": "Couleur du panneau de l’équipe",
+    "es": "Color del panel del equipo",
+    "pt": "Cor do painel da equipa",
+    "fil": "Kulay ng panel ng koponan",
+    "vi": "Màu bảng đội",
+    "th": "สีแผงของทีม",
+    "my": "အသင်းအကန့်အရောင်",
+    "km": "ពណ៌ផ្ទាំងក្រុម",
+    "lo": "ສີແຜງຂອງທີມ",
+    "ar": "لون لوحة الفريق",
+    "hi": "टीम पैनल का रंग",
+    "bn": "দলের প্যানেলের রং",
+    "ur": "ٹیم پینل کا رنگ",
+}
+for _code, _label in TEAM_COLOR_LABELS.items():
+    TRANSLATIONS[_code]["team_color"] = _label
+
+
+# 浏览按钮、移除按钮、尺寸提示、无效文件提示。
+IMAGE_LABELS = {
+    "en": ("Browse image…", "Remove image", "Please upload an image of at least 1920 × 1600 pixels with a 6:5 aspect ratio.", "Cannot open this image."),
+    "zh-TW": ("瀏覽圖片…", "移除圖片", "請上傳解析度不低於 1920 × 1600 像素且符合 6:5 長寬比的圖片。", "無法開啟此圖片。"),
+    "zh-CN": ("浏览图片…", "移除图片", "请上传分辨率不低于 1920 × 1600 像素且符合 6:5 长宽比的图片。", "无法打开此图片。"),
+    "ms": ("Pilih imej…", "Buang imej", "Muat naik imej sekurang-kurangnya 1920 × 1600 piksel dengan nisbah 6:5.", "Imej tidak dapat dibuka."),
+    "id": ("Pilih gambar…", "Hapus gambar", "Unggah gambar minimal 1920 × 1600 piksel dengan rasio aspek 6:5.", "Gambar tidak dapat dibuka."),
+    "fr": ("Choisir une image…", "Retirer l’image", "Choisissez une image d’au moins 1920 × 1600 pixels au format 6:5.", "Impossible d’ouvrir cette image."),
+    "es": ("Buscar imagen…", "Quitar imagen", "Sube una imagen de al menos 1920 × 1600 píxeles con relación de aspecto 6:5.", "No se puede abrir esta imagen."),
+    "pt": ("Escolher imagem…", "Remover imagem", "Carregue uma imagem de pelo menos 1920 × 1600 píxeis com proporção 6:5.", "Não é possível abrir esta imagem."),
+    "fil": ("Pumili ng larawan…", "Alisin ang larawan", "Mag-upload ng larawang hindi bababa sa 1920 × 1600 pixel na may proporsyong 6:5.", "Hindi mabuksan ang larawan."),
+    "vi": ("Chọn ảnh…", "Xóa ảnh", "Tải ảnh lên có độ phân giải tối thiểu 1920 × 1600 pixel và tỷ lệ 6:5.", "Không thể mở ảnh này."),
+    "th": ("เลือกภาพ…", "ลบภาพ", "อัปโหลดภาพขนาดอย่างน้อย 1920 × 1600 พิกเซล ที่มีอัตราส่วน 6:5", "ไม่สามารถเปิดภาพนี้ได้"),
+    "my": ("ပုံရွေးရန်…", "ပုံဖယ်ရန်", "အနည်းဆုံး 1920 × 1600 ပစ်ဇယ်နှင့် 6:5 အချိုးရှိသောပုံကို တင်ပါ။", "ဤပုံကို ဖွင့်၍မရပါ။"),
+    "km": ("ជ្រើសរូបភាព…", "លុបរូបភាព", "បញ្ចូលរូបភាពយ៉ាងតិច 1920 × 1600 ភីកសែល និងសមាមាត្រ 6:5។", "មិនអាចបើករូបភាពនេះបានទេ។"),
+    "lo": ("ເລືອກຮູບ…", "ລຶບຮູບ", "ອັບໂຫຼດຮູບຂະໜາດຢ່າງໜ້ອຍ 1920 × 1600 ພິກເຊລ ແລະອັດຕາສ່ວນ 6:5.", "ບໍ່ສາມາດເປີດຮູບນີ້ໄດ້"),
+    "ar": ("استعراض الصور…", "إزالة الصورة", "حمّل صورة بدقة لا تقل عن 1920 × 1600 بكسل وبنسبة عرض إلى ارتفاع 6:5.", "تعذر فتح هذه الصورة."),
+    "hi": ("चित्र चुनें…", "चित्र हटाएँ", "कम से कम 1920 × 1600 पिक्सेल और 6:5 अनुपात वाला चित्र अपलोड करें।", "यह चित्र नहीं खोला जा सकता।"),
+    "bn": ("ছবি বাছুন…", "ছবি সরান", "অন্তত 1920 × 1600 পিক্সেল এবং 6:5 অনুপাতের ছবি আপলোড করুন।", "এই ছবি খোলা যায়নি।"),
+    "ur": ("تصویر منتخب کریں…", "تصویر ہٹائیں", "کم از کم 1920 × 1600 پکسل اور 6:5 تناسب والی تصویر اپ لوڈ کریں۔", "یہ تصویر کھولی نہیں جا سکی۔"),
+}
+for _code, _labels in IMAGE_LABELS.items():
+    TRANSLATIONS[_code].update(zip(
+        ("browse_image", "remove_image", "image_hint", "image_error"), _labels))
+
+
+FINAL_RESULT_LABELS = {
+    "en": ("Announce Final Winner", "End the match and announce the final winner?", "The current game will be recorded first.", "The total games won are tied. A final winner cannot be determined.", "Match Result", "Champion", "Close Result"),
+    "zh-TW": ("宣布最終勝方", "確定結束比賽並宣布最終勝方？", "將先記錄目前已分出勝負的一局。", "雙方累計勝局數相同，無法判定最終勝方。", "比賽結果", "優勝隊伍", "關閉結果"),
+    "zh-CN": ("宣布最终胜方", "确定结束比赛并宣布最终胜方？", "将先记录当前已分出胜负的一局。", "双方累计胜局数相同，无法判定最终胜方。", "比赛结果", "获胜队伍", "关闭结果"),
+    "ms": ("Umum Pemenang Akhir", "Tamatkan perlawanan dan umumkan pemenang akhir?", "Set semasa akan direkodkan dahulu.", "Jumlah set dimenangi seri. Pemenang akhir tidak dapat ditentukan.", "Keputusan Perlawanan", "Juara", "Tutup Keputusan"),
+    "id": ("Umumkan Pemenang Akhir", "Akhiri pertandingan dan umumkan pemenang akhir?", "Gim saat ini akan dicatat terlebih dahulu.", "Jumlah kemenangan seri. Pemenang akhir belum dapat ditentukan.", "Hasil Pertandingan", "Juara", "Tutup Hasil"),
+    "fr": ("Annoncer le vainqueur final", "Terminer le match et annoncer le vainqueur final ?", "La manche actuelle sera d’abord validée.", "Égalité de manches gagnées : aucun vainqueur final.", "Résultat du match", "Vainqueur", "Fermer le résultat"),
+    "es": ("Anunciar ganador final", "¿Finalizar el partido y anunciar el ganador final?", "Primero se registrará el juego actual.", "Empate en juegos ganados. No se puede determinar el ganador final.", "Resultado del partido", "Campeón", "Cerrar resultado"),
+    "pt": ("Anunciar vencedor final", "Terminar a partida e anunciar o vencedor final?", "O jogo atual será registado primeiro.", "Empate nos jogos ganhos. Não é possível determinar o vencedor final.", "Resultado da partida", "Campeão", "Fechar resultado"),
+    "fil": ("Ipahayag ang huling nanalo", "Tapusin ang laban at ipahayag ang huling nanalo?", "Itatala muna ang kasalukuyang laro.", "Tabla ang bilang ng panalo. Hindi matutukoy ang huling nanalo.", "Resulta ng laban", "Kampeon", "Isara ang resulta"),
+    "vi": ("Công bố đội thắng chung cuộc", "Kết thúc trận đấu và công bố đội thắng chung cuộc?", "Ván hiện tại sẽ được ghi nhận trước.", "Số ván thắng bằng nhau. Không thể xác định đội thắng chung cuộc.", "Kết quả trận đấu", "Đội vô địch", "Đóng kết quả"),
+    "th": ("ประกาศผู้ชนะสุดท้าย", "จบการแข่งขันและประกาศผู้ชนะสุดท้ายหรือไม่?", "จะบันทึกเกมปัจจุบันก่อน", "จำนวนเกมที่ชนะเท่ากัน ไม่สามารถตัดสินผู้ชนะสุดท้ายได้", "ผลการแข่งขัน", "ผู้ชนะ", "ปิดผลการแข่งขัน"),
+    "my": ("နောက်ဆုံးအနိုင်ရသူ ကြေညာရန်", "ပြိုင်ပွဲပြီးဆုံး၍ နောက်ဆုံးအနိုင်ရသူကို ကြေညာမလား။", "လက်ရှိပွဲကို အရင်မှတ်တမ်းတင်မည်။", "အနိုင်ရပွဲအရေအတွက် တူနေ၍ အနိုင်ရသူ မဆုံးဖြတ်နိုင်ပါ။", "ပြိုင်ပွဲရလဒ်", "အနိုင်ရအသင်း", "ရလဒ်ပိတ်ရန်"),
+    "km": ("ប្រកាសអ្នកឈ្នះចុងក្រោយ", "បញ្ចប់ការប្រកួត និងប្រកាសអ្នកឈ្នះចុងក្រោយឬ?", "កត់ត្រាវគ្គបច្ចុប្បន្នជាមុន។", "ចំនួនវគ្គឈ្នះស្មើគ្នា មិនអាចកំណត់អ្នកឈ្នះបានទេ។", "លទ្ធផលការប្រកួត", "ក្រុមឈ្នះ", "បិទលទ្ធផល"),
+    "lo": ("ປະກາດຜູ້ຊະນະສຸດທ້າຍ", "ຈົບການແຂ່ງຂັນ ແລະປະກາດຜູ້ຊະນະບໍ?", "ຈະບັນທຶກເກມປັດຈຸບັນກ່ອນ.", "ຈໍານວນເກມທີ່ຊະນະເທົ່າກັນ ບໍ່ສາມາດຕັດສິນຜູ້ຊະນະໄດ້.", "ຜົນການແຂ່ງຂັນ", "ຜູ້ຊະນະ", "ປິດຜົນ"),
+    "ar": ("إعلان الفائز النهائي", "إنهاء المباراة وإعلان الفائز النهائي؟", "سيتم تسجيل الجولة الحالية أولاً.", "عدد الجولات الفائزة متساوٍ، ولا يمكن تحديد الفائز النهائي.", "نتيجة المباراة", "البطل", "إغلاق النتيجة"),
+    "hi": ("अंतिम विजेता घोषित करें", "मैच समाप्त करके अंतिम विजेता घोषित करें?", "वर्तमान खेल पहले दर्ज किया जाएगा।", "जीते गए खेलों की संख्या बराबर है। अंतिम विजेता तय नहीं किया जा सकता।", "मैच परिणाम", "विजेता", "परिणाम बंद करें"),
+    "bn": ("চূড়ান্ত বিজয়ী ঘোষণা", "ম্যাচ শেষ করে চূড়ান্ত বিজয়ী ঘোষণা করবেন?", "বর্তমান খেলাটি আগে রেকর্ড করা হবে।", "জয়ের সংখ্যা সমান। চূড়ান্ত বিজয়ী নির্ধারণ করা যাচ্ছে না।", "ম্যাচের ফলাফল", "বিজয়ী দল", "ফলাফল বন্ধ করুন"),
+    "ur": ("حتمی فاتح کا اعلان", "میچ ختم کرکے حتمی فاتح کا اعلان کریں؟", "موجودہ کھیل پہلے درج کیا جائے گا۔", "جیتے گئے کھیل برابر ہیں۔ حتمی فاتح کا تعین نہیں کیا جا سکتا۔", "میچ کا نتیجہ", "فاتح ٹیم", "نتیجہ بند کریں"),
+}
+for _code, _labels in FINAL_RESULT_LABELS.items():
+    TRANSLATIONS[_code].update(zip(('announce_final', 'final_confirm', 'final_pending', 'final_tied', 'final_result', 'champion', 'close_result'), _labels))
+
+
+# 第二荧幕：0 为主荧幕，1 为首个非主荧幕。
+SECONDARY_MONITOR_INDEX = 1
+
+
+@dataclass(frozen=True)
+class Monitor:
+    x: int
+    y: int
+    width: int
+    height: int
+    primary: bool = False
+
+
+def enable_dpi_awareness():
+    """在建立 Tk 窗口前启用 Windows 多荧幕 DPI 支持。"""
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        f = user32.SetProcessDpiAwarenessContext
+        f.argtypes = [ctypes.c_void_p]
+        f.restype = wintypes.BOOL
+        if f(ctypes.c_void_p(-4)):
+            return
+    except (AttributeError, OSError):
+        pass
+    # 兼容旧版 Windows。
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
+
+
+def get_monitors(root):
+    """取得 Windows 扩展桌面的真实坐标，包括负坐标。"""
+    fallback = [Monitor(0, 0, root.winfo_screenwidth(),
+                        root.winfo_screenheight(), True)]
+    if sys.platform != "win32":
+        return fallback
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    user32 = ctypes.windll.user32
+    monitor_info = user32.GetMonitorInfoW
+    monitor_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+    monitor_info.restype = wintypes.BOOL
+    callback_type = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HANDLE, wintypes.HDC,
+        ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+    monitors = []
+
+    @callback_type
+    def callback(handle, hdc, rect, data):
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if monitor_info(handle, ctypes.byref(info)):
+            r = info.rcMonitor
+            monitors.append(Monitor(
+                r.left, r.top, r.right - r.left, r.bottom - r.top,
+                bool(info.dwFlags & 1)))
+        return True
+
+    enum = user32.EnumDisplayMonitors
+    enum.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT),
+                     callback_type, wintypes.LPARAM]
+    enum.restype = wintypes.BOOL
+    if not enum(None, None, callback, 0) or not monitors:
+        return fallback
+    return sorted(monitors, key=lambda m: (not m.primary, m.x, m.y))
+
+
+def position_window(window, monitor, fullscreen):
+    """把窗口放入指定显示器，Windows 原生坐标支持副屏位于左侧。"""
+    if fullscreen:
+        width, height = monitor.width, monitor.height
+    else:
+        width = max(1, min(1100, int(monitor.width * 0.85)))
+        height = max(1, min(740, int(monitor.height * 0.78)))
+    x = monitor.x + (monitor.width - width) // 2
+    y = monitor.y + (monitor.height - height) // 2
+
+    if sys.platform != "win32":
+        window.attributes("-fullscreen", fullscreen)
+        if not fullscreen:
+            window.geometry(f"{width}x{height}+{x}+{y}")
+        return
+
+    # 先退出全屏，再移动到目标显示器，然后进入全屏。
+    # Tk 在进入全屏时会根据窗口当前所在的显示器选定显示区域。
+    window.attributes("-fullscreen", False)
+    window.update_idletasks()
+    window.geometry(f"{width}x{height}")
+    window.update_idletasks()
+    user32 = ctypes.windll.user32
+    ancestor = user32.GetAncestor
+    ancestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    ancestor.restype = wintypes.HWND
+    move = user32.SetWindowPos
+    move.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                     ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    move.restype = wintypes.BOOL
+
+    def apply_position():
+        hwnd = ancestor(window.winfo_id(), 2) or window.winfo_id()
+        # SWP_NOZORDER | SWP_NOACTIVATE
+        if not move(hwnd, None, x, y, width, height, 0x0014):
+            raise OSError("不能将窗口移动到指定显示器")
+
+    apply_position()
+    if fullscreen:
+        window.attributes("-fullscreen", True)
+        window.update_idletasks()
+        apply_position()
+
+
+
+@dataclass
+class Scoreboard:
+    left_name: str = LEFT_NAME
+    right_name: str = RIGHT_NAME
+    left_score: int = LEFT_SCORE
+    right_score: int = RIGHT_SCORE
+    left_games: int = 0
+    right_games: int = 0
+    game: int = 1
+    title: str = MATCH_TITLE
+    left_color: str = LEFT_COLOR
+    right_color: str = RIGHT_COLOR
+    left_image: Optional[Image.Image] = None
+    right_image: Optional[Image.Image] = None
+
+    def change(self, side: str, amount: int) -> None:
+        if side == "left":
+            self.left_score = max(0, self.left_score + amount)
+        elif side == "right":
+            self.right_score = max(0, self.right_score + amount)
+
+    def reset(self) -> None:
+        self.left_score = self.right_score = 0
+
+    def swap(self) -> None:
+        self.left_name, self.right_name = self.right_name, self.left_name
+        self.left_score, self.right_score = self.right_score, self.left_score
+        self.left_games, self.right_games = self.right_games, self.left_games
+        self.left_color, self.right_color = self.right_color, self.left_color
+        self.left_image, self.right_image = self.right_image, self.left_image
+
+    def teams(self, mirrored=False):
+        """显示顺序与数据始终同步；颜色随显示方左右反转。"""
+        teams = (
+            (self.left_name, self.left_score, self.left_games, self.left_color),
+            (self.right_name, self.right_score, self.right_games, self.right_color),
+        )
+        return teams[::-1] if mirrored else teams
+
+    def team_images(self, mirrored=False):
+        images = (self.left_image, self.right_image)
+        return images[::-1] if mirrored else images
+
+    def projected_final_wins(self):
+        """如本局已分出胜负，则在宣布最终胜方时将本局计入一次。"""
+        return (self.left_games + int(self.left_score > self.right_score),
+                self.right_games + int(self.right_score > self.left_score))
+
+    def finish_game(self):
+        """按当前比分记录赢局，并开启下一局；平分时不处理。"""
+        if self.left_score == self.right_score:
+            return False
+        if self.left_score > self.right_score:
+            self.left_games += 1
+        else:
+            self.right_games += 1
+        self.game += 1
+        self.reset()
+        return True
+
+    def rows(self):
+        """与原 Excel A1:B4 相同的四行数据。"""
+        return (
+            (self.left_name, self.right_name),
+            (self.left_score, self.right_score),
+            (self.right_name, self.left_name),
+            (self.right_score, self.left_score),
+        )
+
+
+class MatchClock:
+    def __init__(self):
+        self.accumulated = 0.0
+        self.started = None
+
+    @property
+    def running(self):
+        return self.started is not None
+
+    def seconds(self):
+        return int(self.accumulated + (time.monotonic() - self.started
+                   if self.running else 0.0))
+
+    def toggle(self):
+        if self.running:
+            self.accumulated += time.monotonic() - self.started
+            self.started = None
+        else:
+            self.started = time.monotonic()
+
+    def reset(self):
+        self.accumulated = 0.0
+        self.started = None
+
+    def text(self):
+        seconds = self.seconds()
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+class VictoryAnimation:
+    """同一时间轴驱动两个显示端，持续闪烁及循环飘落，关闭窗口才停止。"""
+    FRAME_MS = 50
+    FLASH_PERIOD = 1.0
+
+    def __init__(self, scheduler, update, clock=None):
+        self.scheduler = scheduler
+        self.update = update
+        self.clock = clock or time.monotonic
+        self.active = False
+        self.elapsed = 0.0
+        self.running = False
+        self.started = None
+        self.job = None
+
+    def start(self):
+        self.cancel()
+        self.running = True
+        self.started = self.clock()
+        self._tick()
+
+    def _tick(self):
+        self.job = None
+        if not self.running:
+            return
+        self.elapsed = max(0.0, self.clock() - self.started)
+        self.active = self.elapsed % self.FLASH_PERIOD < self.FLASH_PERIOD / 2
+        self.update(self.active, self.elapsed)
+        if self.running:
+            self.job = self.scheduler.after(self.FRAME_MS, self._tick)
+
+    def cancel(self):
+        self.running = False
+        if self.job is not None:
+            try:
+                self.scheduler.after_cancel(self.job)
+            except tk.TclError:
+                pass
+            self.job = None
+        self.active = False
+
+
+CELEBRATION_PARTICLE_COUNT = 40
+
+
+def celebration_particle(index, elapsed, width, height):
+    """固定种子式参数：循环落下、轻微摆动、柔和明暗变化；两屏按比例同步。"""
+    side = -1 if index < CELEBRATION_PARTICLE_COUNT // 2 else 1
+    i = index % (CELEBRATION_PARTICLE_COUNT // 2)
+    phase = ((i * 17 + (3 if side == 1 else 0)) % 23) / 23
+    speed = 0.09 + (i % 5) * 0.018
+    progress = (phase + elapsed * speed) % 1.0
+    # 只在画面两侧飘落，避免遮挡队名和比分。
+    inset = 0.055 + (i * 13 % 17) / 340
+    sway = 0.009 * math.sin(elapsed * 0.8 + i * 1.7)
+    x_fraction = inset + sway if side == -1 else 1 - inset - sway
+    x = width * x_fraction
+    y = height * (0.035 + progress * 0.93)
+    d = max(1.0, min(width, height) * (0.0023 + (i % 4) * 0.00065))
+    # 在循环首尾渐隐；各粒子的亮暗不同步，不产生整屏骤闪。
+    fade = min(1.0, progress / 0.10, (1.0 - progress) / 0.10)
+    twinkle = 0.56 + 0.32 * math.sin(elapsed * 2.4 + i * 1.9 + side)
+    opacity = max(0.0, fade * twinkle)
+    base = (10, 21, 38)
+    palette = ((231, 198, 117), (100, 139, 176), (190, 155, 88))
+    target = palette[(i + (1 if side == 1 else 0)) % len(palette)]
+    rgb = [round(a + (b - a) * opacity) for a, b in zip(base, target)]
+    color = "#" + "".join(f"{c:02X}" for c in rgb)
+    return (x, y-d, x+d, y, x, y+d, x-d, y), color
+
+
+def lifecycle_log(message):
+    """记录程序启动及退出阶段；不记录队名、比分、支付或用户资料。"""
+    try:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".local" / "state")
+        path = Path(base) / "Whisker" / "PhotoScoreboard" / "shutdown.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # 日志有大小上限；避免长期累积。
+        if path.exists() and path.stat().st_size > 256 * 1024:
+            path.write_text("", encoding="utf-8")
+        with path.open("a", encoding="utf-8") as log:
+            log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} PID={os.getpid()} {message}\n")
+    except OSError:
+        # 日志无法写入时不能妨碍正常运行或退出。
+        pass
+
+
+def shutdown_watchdog():
+    """仅在用户明确退出后启用；正常退出时守护线程不会阻止进程结束。"""
+    time.sleep(10)
+    lifecycle_log("shutdown timeout; terminating own application process")
+    os._exit(1)
+
+
+class ScoreboardApp:
+    def __init__(self, root, standalone=False):
+        self.root = root
+        self._standalone = standalone
+        self._closing = False
+        self._tick_job = None
+        self._startup_job = None
+        self._victory_animation = None
+        self.model = Scoreboard()
+        self.clock = MatchClock()
+        self.last_clock_second = -1
+        self.fullscreen = False
+        self.lang = "en"
+        self.names_customized = False
+        self.localized_widgets = []
+        self.modal = None
+        root.title("Whisker Photo Scoreboard — " + self.tr("control"))
+        root.geometry("1100x740")
+        root.minsize(760, 500)
+        root.configure(bg="#101820")
+        root.update_idletasks()
+        self.monitors = get_monitors(root)
+        self.primary = self.monitors[0]
+        self.secondary = (
+            self.monitors[SECONDARY_MONITOR_INDEX]
+            if 0 < SECONDARY_MONITOR_INDEX < len(self.monitors) else None
+        )
+        self.set_default_city_names(self.lang)
+        self.audience_window = None
+        self.audience_board = None
+        if self.secondary is not None:
+            self.audience_window = tk.Toplevel(root)
+            self.audience_window.title("Whisker Photo Scoreboard — " + self.tr("audience"))
+            self.audience_window.configure(bg="#101820")
+            self.audience_window.protocol("WM_DELETE_WINDOW", self.close_app)
+            self.audience_board = tk.Canvas(
+                self.audience_window, bg="#101820", highlightthickness=0)
+            self.audience_board.pack(fill="both", expand=True)
+            self.audience_board.bind("<Configure>", self.redraw)
+            # 第二荧幕也接受快捷键，但没有操作按钮。
+            self.audience_window.bind("<KeyPress>", self.on_key)
+        root.protocol("WM_DELETE_WINDOW", self.close_app)
+        # 使用 Windows 常见字体；没有时由 Tk 自动选择替代字体。
+        self.family = "Microsoft YaHei"
+        self.score_family = "Arial"
+        self.board = tk.Canvas(root, bg="#101820", highlightthickness=0)
+        self.board.pack(side="top", fill="both", expand=True, padx=8, pady=(8, 0))
+        self.board.bind("<Configure>", self.redraw)
+        self.board.bind("<Double-Button-1>", self.on_double_click)
+        self.board.bind("<Button-1>", lambda event: self.board.focus_set())
+
+        control = ttk.Frame(root, padding=(8, 8))
+        control.pack(fill="x", side="bottom")
+        buttons = [
+            ("left_plus", lambda: self.change("left", 1)),
+            ("left_minus", lambda: self.change("left", -1)),
+            ("swap", self.swap),
+            ("reset", self.reset),
+            ("edit_names", self.edit_names),
+            ("fullscreen", self.toggle_fullscreen),
+            ("right_minus", lambda: self.change("right", -1)),
+            ("right_plus", lambda: self.change("right", 1)),
+        ]
+        for col, (key, command) in enumerate(buttons):
+            self.make_button(control, key, command, 0, col)
+            control.columnconfigure(col, weight=1, uniform="score_controls")
+        extra = ttk.Frame(control)
+        extra.grid(row=1, column=0, columnspan=8, sticky="ew", pady=(5, 0))
+        self.timer_button = self.make_button(extra, "start", self.toggle_clock, 0, 0)
+        for col, (key, command) in enumerate([
+            ("reset_clock", self.reset_clock), ("record", self.finish_game),
+            ("settings", self.edit_match)
+        ], 1):
+            self.make_button(extra, key, command, 0, col)
+        for col in range(4):
+            extra.columnconfigure(col, weight=1, uniform="extra_controls")
+        self.shortcut_label = ttk.Label(control, anchor="center", justify="center")
+        self.shortcut_label.grid(row=2, column=0, columnspan=8, sticky="ew", pady=(6, 0))
+        control.bind("<Configure>", lambda e: self.shortcut_label.configure(wraplength=max(100, e.width-20)))
+        bottom = ttk.Frame(control)
+        bottom.grid(row=3, column=0, columnspan=8, sticky="e", pady=(5, 0))
+        self.make_button(bottom, "instructions", self.show_help, 0, 0, compact=True)
+        self.lang_button = ttk.Menubutton(bottom)
+        self.lang_button.grid(row=0, column=1, padx=2, sticky="ew")
+        self.lang_menu = tk.Menu(self.lang_button, tearoff=False)
+        self.lang_button.configure(menu=self.lang_menu)
+        for code, label in LANGUAGE_NAMES.items():
+            self.lang_menu.add_command(label=label, command=lambda c=code: self.set_language(c))
+        self.make_button(bottom, "about", self.show_about, 0, 2, compact=True)
+        self.refresh_language()
+        root.bind("<KeyPress>", self.on_key)
+        root.bind_all("<Control-q>", self.close_app, add="+")
+        root.bind_all("<Control-Q>", self.close_app, add="+")
+        self._startup_job = root.after_idle(self.start_displays)
+        # 初始计时器未运行：不安排周期任务。
+
+    def _cancel_job(self, attr):
+        job = getattr(self, attr, None)
+        setattr(self, attr, None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+
+    def _schedule_tick(self):
+        if not self._closing and self.clock.running and self._tick_job is None:
+            self._tick_job = self.root.after(200, self.tick)
+
+    def close_app(self, event=None):
+        """统一的退出入口：停止任务、解除锁定、销毁全部窗口及退出事件循环。"""
+        if self._closing:
+            return "break"
+        self._closing = True
+        lifecycle_log("close requested")
+        if self._standalone:
+            # 防止 Tk 原生清理或解释器退出异常后，自己的进程一直残留。
+            # 不关闭其他进程，也不在正常使用期间启动超时计时。
+            try:
+                threading.Thread(target=shutdown_watchdog, daemon=True,
+                                 name="WhiskerShutdownWatchdog").start()
+            except RuntimeError:
+                lifecycle_log("shutdown watchdog unavailable")
+        try:
+            self._cancel_job("_startup_job")
+            self._cancel_job("_tick_job")
+            if self.clock.running:
+                self.clock.toggle()
+            if self._victory_animation is not None:
+                self._victory_animation.cancel()
+                self._victory_animation = None
+            lifecycle_log("timers stopped")
+            try:
+                grabbed = self.root.grab_current()
+                if grabbed is not None:
+                    grabbed.grab_release()
+            except tk.TclError:
+                pass
+            self.modal = None
+            # 先清除图像引用，再由 Tk 递归销毁包含所有子窗口的根窗口。
+            for board in (getattr(self, "board", None), self.audience_board):
+                if board is not None:
+                    cache = getattr(board, "_panel_image_cache", None)
+                    if cache is not None:
+                        try:
+                            board.delete("all")
+                        except tk.TclError:
+                            pass
+                        cache.clear()
+            self.model.left_image = None
+            self.model.right_image = None
+            lifecycle_log("window resources released")
+        except Exception as exc:
+            lifecycle_log("cleanup exception: " + type(exc).__name__)
+        finally:
+            # 即使局部资源清理失败，也一定尝试完成两个退出步骤。
+            try:
+                self.root.quit()
+                lifecycle_log("Tk quit requested")
+            except tk.TclError:
+                pass
+            try:
+                self.root.destroy()
+                lifecycle_log("Tk windows destroyed")
+            except tk.TclError:
+                lifecycle_log("Tk already destroyed or unavailable")
+        return "break"
+
+    def tr(self, key, **kwargs):
+        value = TRANSLATIONS[self.lang][key]
+        return value.format(**kwargs) if kwargs else value
+
+    def make_button(self, parent, key, command, row, col, compact=False):
+        if compact:
+            button = ttk.Button(parent, text=self.tr(key), command=command)
+        else:
+            button = tk.Button(parent, text=self.tr(key), command=command,
+                               width=1, padx=4, pady=4, relief="groove", wraplength=100)
+            button.bind("<Configure>", lambda e, b=button:
+                        b.configure(wraplength=max(20, e.width-14)))
+        button.grid(row=row, column=col, padx=2, pady=2, sticky="nsew")
+        self.localized_widgets.append((button, key))
+        return button
+
+    def shortcut_text(self):
+        return ("Z " + self.tr("left_plus") + "    X " + self.tr("left_minus")
+                + "    F " + self.tr("swap") + "    T " + self.tr("reset")
+                + "    N " + self.tr("right_minus") + "    M " + self.tr("right_plus")
+                + "    F11 " + self.tr("fullscreen") + "    Esc " + self.tr("exit_fullscreen")
+                + "\n" + self.tr("direction" if self.secondary else "single"))
+
+    def refresh_language(self):
+        self.root.title("Whisker Photo Scoreboard — " + self.tr("control"))
+        if self.audience_window is not None:
+            self.audience_window.title("Whisker Photo Scoreboard — " + self.tr("audience"))
+        for widget, key in self.localized_widgets:
+            widget.configure(text=self.tr(key))
+        self.timer_button.configure(text=self.tr("pause" if self.clock.running else "start"))
+        self.lang_button.configure(text=self.tr("language") + " · " + LANGUAGE_NAMES[self.lang])
+        self.shortcut_label.configure(text=self.shortcut_text())
+
+    def set_default_city_names(self, code):
+        cities = TRANSLATIONS[code]
+        setattr(self.model, self.control_side("left") + "_name", cities["default_left"])
+        setattr(self.model, self.control_side("right") + "_name", cities["default_right"])
+
+    def set_language(self, code):
+        if code == self.lang or code not in LANGUAGE_NAMES:
+            return
+        target = TRANSLATIONS[code]
+        if not self.notice(target["language"],
+                           target["confirm_language"].format(language=LANGUAGE_NAMES[code]),
+                           confirm=True, language_code=code):
+            return
+        previous = TRANSLATIONS[self.lang]
+        next_language = TRANSLATIONS[code]
+        # 任一队名手动保存后，本次运行期间不再自动替换双方队名。
+        if not self.names_customized:
+            self.set_default_city_names(code)
+        if self.model.title == previous["default_title"]:
+            self.model.title = next_language["default_title"]
+        self.lang = code
+        self.refresh_language()
+        self.redraw()
+        self.board.focus_set()
+
+    def dialog(self, title):
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        window.title(title)
+        window.transient(self.root)
+        window.configure(bg="#f4f6f8")
+        self.modal = window
+        window.bind("<Escape>", lambda e: window.destroy())
+        return window
+
+    def wait_dialog(self, window):
+        try:
+            if self._closing:
+                return
+            # 完成布局后再定位，避免弹窗先出现在其他荧幕。
+            self.root.update_idletasks()
+            window.update_idletasks()
+            width, height = window.winfo_reqwidth(), window.winfo_reqheight()
+            x = self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2
+            y = self.root.winfo_rooty() + (self.root.winfo_height() - height) // 2
+            window.geometry(f"{width}x{height}+0+0")
+            window.deiconify()
+            window.update_idletasks()
+            if sys.platform == "win32":
+                # 使用真实桌面坐标，兼容负坐标及多荧幕。
+                user32 = ctypes.windll.user32
+                ancestor = user32.GetAncestor
+                ancestor.argtypes = [wintypes.HWND, wintypes.UINT]
+                ancestor.restype = wintypes.HWND
+                move = user32.SetWindowPos
+                move.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+                move.restype = wintypes.BOOL
+                hwnd = ancestor(window.winfo_id(), 2) or window.winfo_id()
+                if not move(hwnd, None, x, y, 0, 0, 0x0015):
+                    window.geometry(f"{width}x{height}{x:+d}{y:+d}")
+            else:
+                window.geometry(f"{width}x{height}{x:+d}{y:+d}")
+            window.lift(self.root)
+            window.wait_visibility() if not window.winfo_viewable() else None
+            if self._closing:
+                return
+            window.grab_set()
+            window.focus_set() if window.focus_get() is None else None
+            self.root.wait_window(window)
+        except tk.TclError:
+            if not self._closing:
+                raise
+        finally:
+            try:
+                if window.winfo_exists():
+                    window.grab_release()
+                    window.destroy()
+            except tk.TclError:
+                pass
+            if self.modal is window:
+                self.modal = None
+            if not self._closing and self.board.winfo_exists():
+                self.board.focus_set()
+
+    def notice(self, title, body, confirm=False, language_code=None):
+        if self._closing:
+            return False
+        labels = TRANSLATIONS[language_code or self.lang]
+        result = False
+        window = self.dialog(title)
+        panel = ttk.Frame(window, padding=20)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text=body, wraplength=430, justify="left").pack(fill="x", pady=(0, 18))
+        def accept():
+            nonlocal result
+            result = True
+            window.destroy()
+        buttons = ttk.Frame(panel)
+        buttons.pack(anchor="e")
+        ttk.Button(buttons, text=labels["yes" if confirm else "ok"], command=accept).pack(side="left")
+        if confirm:
+            ttk.Button(buttons, text=labels["no"], command=window.destroy).pack(side="left", padx=(8, 0))
+        window.bind("<Return>", lambda e: accept())
+        self.wait_dialog(window)
+        return result
+
+    def show_about(self):
+        window = self.dialog(self.tr("about") + " — Whisker Photo Scoreboard")
+        window.resizable(False, False)
+        outer_bg = "#F4F6F8"
+        panel_bg = "#121A20"
+        window.configure(bg=outer_bg)
+        card_width = min(838, max(300, self.root.winfo_screenwidth() - 80))
+        content_width = card_width - 48
+        canvas = tk.Canvas(window, bg=outer_bg, highlightthickness=0, bd=0)
+        canvas.pack(padx=14, pady=14)
+        panel = tk.Frame(canvas, bg=panel_bg, padx=22, pady=18)
+
+        def rounded_rect(target, x1, y1, x2, y2, radius, color):
+            return target.create_polygon(
+                x1 + radius, y1, x2 - radius, y1, x2, y1,
+                x2, y1 + radius, x2, y2 - radius, x2, y2,
+                x2 - radius, y2, x1 + radius, y2, x1, y2,
+                x1, y2 - radius, x1, y1 + radius, x1, y1,
+                smooth=True, splinesteps=24, fill=color, outline="")
+
+        def line(value, size, color, pad=5, bold=False):
+            tk.Label(panel, text=value, bg=panel_bg, fg=color,
+                     font=(self.family, size, "bold" if bold else "normal"),
+                     wraplength=content_width - 8, justify="center").pack(
+                         fill="x", pady=pad)
+
+        def open_kofi(event=None):
+            try:
+                if not webbrowser.open_new_tab("https://ko-fi.com/whisker76coconut"):
+                    raise RuntimeError("No browser available")
+            except Exception:
+                messagebox.showinfo(
+                    "Ko-fi", "Please open this link in your browser:\n"
+                    "https://ko-fi.com/whisker76coconut", parent=window)
+
+        def band(text, fill, color, command=None):
+            height = 54 if command else 48
+            strip = tk.Canvas(panel, width=content_width, height=height,
+                              bg=panel_bg, bd=0, highlightthickness=0,
+                              takefocus=bool(command),
+                              cursor="hand2" if command else "")
+            strip.pack(fill="x", pady=(5, 5))
+            background = rounded_rect(strip, 1, 1, content_width - 1,
+                                      height - 1, 10, fill)
+            strip.create_text(content_width / 2, height / 2, text=text,
+                              fill=color, font=(self.family, 13, "bold"))
+            if command:
+                strip.bind("<Button-1>", command)
+                strip.bind("<Return>", command)
+                strip.bind("<space>", command)
+                strip.bind("<Enter>", lambda e: strip.itemconfigure(
+                    background, fill="#FFE34C"))
+                strip.bind("<Leave>", lambda e: strip.itemconfigure(
+                    background, fill=fill))
+                focus_ring = strip.create_rectangle(
+                    3, 3, content_width - 3, height - 3,
+                    outline="#FFFFFF", width=2, dash=(4, 3), state="hidden")
+                strip.bind("<FocusIn>", lambda e: strip.itemconfigure(
+                    focus_ring, state="normal"))
+                strip.bind("<FocusOut>", lambda e: strip.itemconfigure(
+                    focus_ring, state="hidden"))
+            return strip
+
+        line("Whisker Photo Scoreboard", 20, "#78C8EC", (2, 10), True)
+        line("Developed by Whisker", 14, "#FFFFFF", (0, 12))
+        line("This software is provided free of charge.", 13, "#9FE0C4", (0, 15))
+        tk.Frame(panel, bg="#40566A", height=2).pack(fill="x", pady=(2, 12))
+        line("If you find this software useful, consider supporting its continued development.",
+             12, "#DCE4EB", (0, 5))
+        # 蓝色区域是支持研发的标题，不是重复的支付按钮。
+        band("♡ Support the Developer", "#164365", "#FFFFFF")
+        band("☕ Buy Me a Coffee", "#FFD900", "#151515", open_kofi)
+        line("Powered by Ko-fi", 10, "#A5B4BF", (3, 2))
+        line("© 2026 Whisker. All rights reserved.", 11, "#CAD4DD", (5, 0))
+
+        panel.update_idletasks()
+        height = panel.winfo_reqheight()
+        canvas.configure(width=card_width, height=height + 12)
+        rounded_rect(canvas, 0, 0, card_width, height + 12, 14, panel_bg)
+        canvas.create_window(card_width / 2, 6, anchor="n", window=panel,
+                             width=card_width - 4)
+        self.wait_dialog(window)
+
+    def show_help(self):
+        window = self.dialog(self.tr("instructions"))
+        panel = ttk.Frame(window, padding=22)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="1. " + self.tr("help"), wraplength=480, justify="left").pack(anchor="w")
+        ttk.Label(panel, text="2. " + self.tr("shortcuts"), font=(self.family, 12, "bold")).pack(anchor="w", pady=(16, 7))
+        table = ttk.Frame(panel)
+        table.pack(fill="x")
+        for i, (key, label) in enumerate([
+            ("Z", "left_plus"), ("M", "right_plus"), ("X", "left_minus"), ("N", "right_minus"),
+            ("F", "swap"), ("T", "reset"), ("F11", "fullscreen"), ("Esc", "fullscreen")
+        ]):
+            ttk.Label(table, text=key, font=("Arial", 11, "bold")).grid(row=i, column=0, sticky="w", padx=(0, 20), pady=2)
+            value = self.tr(label)
+            if key == "Esc":
+                value = self.tr("exit_fullscreen")
+            ttk.Label(table, text=value).grid(row=i, column=1, sticky="w")
+        ttk.Label(panel, text=self.tr("direction"), wraplength=480).pack(anchor="w", pady=10)
+        ttk.Button(panel, text=self.tr("ok"), command=window.destroy).pack(anchor="e")
+        self.wait_dialog(window)
+
+    def control_side(self, side):
+        """Map referee-screen directions to the shared audience-order model."""
+        if self.secondary is not None:
+            return "right" if side == "left" else "left"
+        return side
+
+    def change(self, side, amount):
+        self.model.change(self.control_side(side), amount)
+        self.redraw()
+
+    def reset(self):
+        self.model.reset()
+        self.redraw()
+
+    def swap(self):
+        self.model.swap()
+        self.redraw()
+
+    def edit_name(self, side):
+        # 双屏模式中，裁判端和观众端的左右方向相反。
+        model_side = self.control_side(side)
+        attr = model_side + "_name"
+        color_attr = model_side + "_color"
+        image_attr = model_side + "_image"
+        window = self.dialog(self.tr("edit_names"))
+        window.resizable(False, False)
+        panel = ttk.Frame(window, padding=18)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text=self.tr(side + "_name")).pack(anchor="w")
+        field = ttk.Entry(panel, width=36)
+        field.insert(0, getattr(self.model, attr))
+        field.pack(fill="x", pady=(6, 14))
+
+        selected = getattr(self.model, color_attr)
+        selected_image = getattr(self.model, image_attr)
+        color_row = ttk.Frame(panel)
+        color_row.pack(fill="x", pady=(2, 14))
+
+        # 显示当前颜色及相应的黑/白文字，点击按钮打开原生颜色选择器。
+        preview = tk.Label(
+            color_row, text=selected.upper(), width=13, padx=8, pady=8,
+            background=selected, foreground=contrasting_text_color(selected),
+            relief="solid", borderwidth=1, font=("Arial", 11, "bold"),
+        )
+        preview.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        def choose_color():
+            nonlocal selected, selected_image
+            _, chosen = colorchooser.askcolor(
+                color=selected, parent=window, title=self.tr("team_color"))
+            if chosen:
+                selected = chosen.upper()
+                selected_image = None
+                update_image_preview()
+                preview.configure(
+                    text=selected, background=selected,
+                    foreground=contrasting_text_color(selected))
+            # 取消颜色选择器时，保留先前的选择。
+
+        ttk.Button(
+            color_row, text=self.tr("team_color") + "…",
+            command=choose_color).pack(side="right")
+
+        image_row = ttk.Frame(panel)
+        image_row.pack(fill="x")
+        image_preview = tk.Label(panel, background="#f4f6f8", borderwidth=0)
+        hint = ttk.Label(panel, text=self.tr("image_hint"), wraplength=420, justify="left")
+        message = tk.Label(panel, foreground="#B42318", background="#f4f6f8",
+                           wraplength=380, justify="left", height=3, anchor="w")
+
+        def update_image_preview():
+            message.configure(text="")
+            # 预留固定的缩略图区域，避免选图后固定大小的窗口截断按钮。
+            if selected_image is None:
+                thumb = Image.new("RGB", (216, 180), selected)
+            else:
+                thumb = fit_panel_image(selected_image, 216, 180, selected)
+            image_preview.image = ImageTk.PhotoImage(thumb, master=window)
+            image_preview.configure(image=image_preview.image)
+
+        def browse_image():
+            nonlocal selected_image
+            path = filedialog.askopenfilename(
+                parent=window, title=self.tr("browse_image"),
+                filetypes=[
+                    ("Image files", "*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff"),
+                    ("All files", "*.*"),
+                ])
+            if not path:
+                return
+            try:
+                candidate = load_panel_image(path)
+            except ImageRequirementsError as exc:
+                message.configure(text=f"{exc.size[0]} × {exc.size[1]} — {self.tr('image_hint')}")
+                return
+            except (OSError, ValueError, Image.DecompressionBombError):
+                message.configure(text=self.tr("image_error"))
+                return
+            selected_image = candidate
+            update_image_preview()
+
+        def remove_image():
+            nonlocal selected_image
+            selected_image = None
+            update_image_preview()
+
+        ttk.Button(image_row, text=self.tr("browse_image"), command=browse_image).pack(side="left")
+        ttk.Button(image_row, text=self.tr("remove_image"), command=remove_image).pack(side="right")
+        hint.pack(anchor="w", pady=(5, 8))
+        image_preview.pack(pady=(2, 8))
+        message.pack(fill="x", pady=(0, 6))
+        update_image_preview()
+
+        def save():
+            name = field.get().strip()
+            if name:
+                if name != getattr(self.model, attr):
+                    self.names_customized = True
+                setattr(self.model, attr, name)
+            # 队名留空时保留原队名，仍可独立修改面板颜色。
+            setattr(self.model, color_attr, selected)
+            setattr(self.model, image_attr, selected_image)
+            self.redraw()
+            window.destroy()
+
+        buttons = ttk.Frame(panel)
+        buttons.pack(anchor="e")
+        ttk.Button(buttons, text=self.tr("ok"), command=save).pack(side="left")
+        ttk.Button(buttons, text=self.tr("cancel"), command=window.destroy).pack(side="left", padx=(8, 0))
+        window.bind("<Return>", lambda e: save())
+        field.focus_set()
+        field.selection_range(0, "end")
+        self.wait_dialog(window)
+
+    def edit_names(self):
+        self.edit_name("left")
+        if not self._closing:
+            self.edit_name("right")
+        if not self._closing:
+            self.board.focus_set()
+
+    def toggle_clock(self):
+        if self._closing:
+            return
+        self.clock.toggle()
+        self.timer_button.configure(text=self.tr("pause" if self.clock.running else "start"))
+        self.last_clock_second = self.clock.seconds()
+        self.redraw()
+        if self.clock.running:
+            self._schedule_tick()
+        else:
+            self._cancel_job("_tick_job")
+
+    def reset_clock(self):
+        self._cancel_job("_tick_job")
+        self.clock.reset()
+        self.last_clock_second = 0
+        self.timer_button.configure(text=self.tr("start"))
+        self.redraw()
+
+    def tick(self):
+        self._tick_job = None
+        if self._closing or not self.clock.running:
+            return
+        current = self.clock.seconds()
+        if current != self.last_clock_second:
+            self.last_clock_second = current
+            self.redraw()
+        self._schedule_tick()
+
+    def record_dialog(self):
+        """本局记录确认：即使本局平分，仍可按累计胜局宣布最终胜方。"""
+        if self._closing:
+            return "cancel"
+        decisive = self.model.left_score != self.model.right_score
+        if decisive:
+            winner = (self.model.left_name if self.model.left_score > self.model.right_score
+                      else self.model.right_name)
+            left, right = self.model.teams(mirrored=self.secondary is not None)
+            msg = self.tr("confirm", winner=winner, game=self.model.game,
+                          score=f"{left[1]} : {right[1]}")
+        else:
+            msg = self.tr("tied")
+        result = "cancel"
+        window = self.dialog(self.tr("record"))
+        panel = ttk.Frame(window, padding=20)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text=msg, wraplength=450, justify="left").pack(fill="x", pady=(0, 18))
+
+        def choose(action):
+            nonlocal result
+            result = action
+            window.destroy()
+
+        buttons = ttk.Frame(panel)
+        buttons.pack(anchor="center")
+        yes = ttk.Button(buttons, text=self.tr("yes"), command=lambda: choose("record"))
+        yes.pack(side="left", padx=4)
+        if not decisive:
+            yes.state(["disabled"])
+        ttk.Button(buttons, text=self.tr("no"), command=window.destroy).pack(side="left", padx=4)
+        ttk.Separator(panel).pack(fill="x", pady=14)
+        tk.Button(panel, text=self.tr("announce_final"), command=lambda: choose("announce"),
+                  bg="#17456B", fg="#FFFFFF", activebackground="#245A83",
+                  activeforeground="#FFFFFF", relief="flat", pady=9,
+                  font=(self.family, 11, "bold")).pack(fill="x")
+        if decisive:
+            window.bind("<Return>", lambda e: choose("record"))
+        self.wait_dialog(window)
+        return result
+
+    def finish_game(self):
+        # 否决第二次确认时，重新显示原有的记录本局视窗。
+        while not self._closing:
+            action = self.record_dialog()
+            if self._closing:
+                return
+            if action == "record":
+                self.model.finish_game()
+                self.redraw()
+                return
+            if action != "announce":
+                return
+            if self.announce_final_winner():
+                return
+
+    def announce_final_winner(self):
+        """先确认并检查总胜局，再提交当前未记录的已决一局。"""
+        left_wins, right_wins = self.model.projected_final_wins()
+        pending = self.model.left_score != self.model.right_score
+        msg = self.tr("final_confirm")
+        if pending:
+            msg += "\n\n" + self.tr("final_pending")
+        totals = [(self.model.left_name, left_wins), (self.model.right_name, right_wins)]
+        if self.secondary is not None:
+            totals.reverse()
+        msg += "\n\n" + "\n".join(f"{name}: {wins}" for name, wins in totals)
+        if not self.notice(self.tr("announce_final"), msg, confirm=True):
+            return False
+        if left_wins == right_wins:
+            self.notice(self.tr("final_result"), self.tr("final_tied"))
+            return False
+        if pending:
+            self.model.finish_game()
+        if self.clock.running:
+            self.clock.toggle()
+        self._cancel_job("_tick_job")
+        self.timer_button.configure(text=self.tr("start"))
+        self.redraw()
+        self.show_final_result()
+        return True
+
+    def show_final_result(self):
+        """在裁判端和观众端各建立独立全屏结果窗，共享同一份结果。"""
+        model = self.model
+        winner_index = 0 if model.left_games > model.right_games else 1
+        teams = ((model.left_name, model.left_games, winner_index == 0),
+                 (model.right_name, model.right_games, winner_index == 1))
+        title = model.title
+        windows = []
+        canvases = []
+        control = None
+
+        def update_animation(active, elapsed):
+            # 两个结果视窗使用相同时间点；只更新成绩框与装饰粒子。
+            for canvas in canvases:
+                if canvas.winfo_exists():
+                    self.highlight_winner_card(canvas, active)
+                    self.animate_celebration_particles(canvas, elapsed)
+
+        animation = VictoryAnimation(self.root, update_animation)
+        self._victory_animation = animation
+
+        def close_results(event=None):
+            # 关闭裁判窗口时，先取消动画，再同步关闭观众窗口。
+            animation.cancel()
+            if self._victory_animation is animation:
+                self._victory_animation = None
+            if self._closing:
+                return "break"
+            if control is not None:
+                try:
+                    control.grab_release()
+                except tk.TclError:
+                    pass
+            for window in reversed(windows):
+                if window.winfo_exists():
+                    window.destroy()
+            self.modal = None
+            if self.root.winfo_exists():
+                self.root.lift()
+                self.board.focus_set()
+                self.redraw()
+            return "break"
+
+        def create(monitor, is_control):
+            window = tk.Toplevel(self.root)
+            windows.append(window)
+            window.withdraw()
+            window.title("Whisker Photo Scoreboard — " + self.tr("final_result"))
+            window.configure(bg="#0A1526")
+            window.protocol("WM_DELETE_WINDOW", close_results if is_control else lambda: None)
+            canvas = tk.Canvas(window, bg="#0A1526", highlightthickness=0)
+            canvases.append(canvas)
+            if is_control:
+                footer = tk.Frame(window, bg="#0A1526", pady=12)
+                footer.pack(side="bottom", fill="x")
+                tk.Button(footer, text=self.tr("close_result") + "  (Esc)",
+                          command=close_results, bg="#D9B75A", fg="#101820",
+                          activebackground="#F2D888", activeforeground="#101820",
+                          font=(self.family, 12, "bold"), relief="flat", padx=24,
+                          pady=7).pack()
+                window.bind("<Escape>", close_results)
+                window.bind("<Return>", close_results)
+            canvas.pack(fill="both", expand=True)
+            order = teams[::-1] if is_control and self.secondary is not None else teams
+            canvas.bind("<Configure>", lambda e: self.draw_final_result(canvas, title, order, animation.active, animation.elapsed))
+            window.deiconify()
+            window.update_idletasks()
+            position_window(window, monitor, True)
+            self.draw_final_result(canvas, title, order, animation.active, animation.elapsed)
+            return window
+
+        try:
+            if self.secondary is not None:
+                create(self.secondary, False)
+            control = create(self.primary, True)
+            self.modal = control
+            control.lift()
+            control.grab_set()
+            control.focus_force()
+            # 等两个结果视窗均就绪后，才开始同步闪烁。
+            animation.start()
+        except (OSError, tk.TclError):
+            close_results()
+            if not self._closing:
+                self.notice(self.tr("display_settings"), self.tr("display_error"))
+
+    def highlight_winner_card(self, canvas, active):
+        """仅柔和改变获胜方的成绩卡背景和金色边框，保持比分清晰。"""
+        canvas.itemconfigure("winner_card", fill="#594727" if active else "#213249",
+                             outline="#F3DA96" if active else "#E7C675")
+        canvas.itemconfigure("winner_stripe", fill="#F3DA96" if active else "#E7C675")
+
+    def animate_celebration_particles(self, canvas, elapsed):
+        """更新已存在的装饰粒子，不重绘文字或成绩。"""
+        w, h = canvas.winfo_width(), canvas.winfo_height()
+        if w < 20 or h < 20:
+            return
+        for i in range(CELEBRATION_PARTICLE_COUNT):
+            points, color = celebration_particle(i, elapsed, w, h)
+            tag = f"celebration_particle_{i}"
+            canvas.coords(tag, *points)
+            canvas.itemconfigure(tag, fill=color)
+
+    def draw_final_result(self, canvas, title, teams, flash_active=False, elapsed=0.0):
+        """深蓝金色颁奖画面，随每个荧幕的实际比例自动排版。"""
+        w, h = canvas.winfo_width(), canvas.winfo_height()
+        if w < 20 or h < 20:
+            return
+        canvas.delete("all")
+        bg, gold, pale, muted = "#0A1526", "#E7C675", "#F7F6F1", "#B4C5DB"
+        canvas.configure(bg=bg)
+        u = min(w, h)
+        center = w / 2
+        def text(x, y, value, size, width, color=pale, family=None):
+            f = self.fit_font(str(value), family or self.family, size, width, bold=True)
+            canvas.create_text(x, y, text=str(value), font=f, fill=color)
+
+        # 金色边框与低调庆祝装饰，保持中央文字区域留白。
+        margin = u * 0.027
+        canvas.create_rectangle(margin, margin, w-margin, h-margin,
+                                outline="#5C523C", width=max(1, round(u*.002)))
+        for i in range(CELEBRATION_PARTICLE_COUNT):
+            points, color = celebration_particle(i, elapsed, w, h)
+            canvas.create_polygon(*points, fill=color, outline="",
+                                  tags=(f"celebration_particle_{i}",))
+        text(center, h*.095, title, h*.045, w*.82, muted)
+        # 奖杯用矢量几何绘制，不依赖系统 emoji 字体。
+        cy, cup = h*.205, u*.065
+        canvas.create_arc(center-cup*1.05, cy-cup*.66, center+cup*1.05,
+                          cy+cup*.40, start=0, extent=180, style="arc",
+                          outline=gold, width=max(2, round(u*.005)))
+        canvas.create_arc(center-cup*1.05, cy-cup*.75, center+cup*1.05,
+                          cy+cup*.55, start=180, extent=180, style="arc",
+                          outline=gold, width=max(2, round(u*.005)))
+        canvas.create_polygon(center-cup*.68, cy-cup*.82, center+cup*.68, cy-cup*.82,
+                              center+cup*.46, cy+cup*.20, center+cup*.18, cy+cup*.47,
+                              center-cup*.18, cy+cup*.47, center-cup*.46, cy+cup*.20,
+                              fill=gold)
+        canvas.create_rectangle(center-cup*.11, cy+cup*.38, center+cup*.11, cy+cup*.77,
+                                fill=gold, outline="")
+        canvas.create_rectangle(center-cup*.48, cy+cup*.76, center+cup*.48, cy+cup*.99,
+                                fill=gold, outline="")
+        text(center, h*.325, self.tr("champion"), h*.055, w*.80, gold)
+        winner = next(team for team in teams if team[2])
+        text(center, h*.435, winner[0], h*.10, w*.82, pale)
+        text(center, h*.54, self.tr("final_result"), h*.038, w*.75, muted)
+
+        # 累计胜局成绩按各显示端原有队伍顺序呈现。
+        card_y0, card_y1 = h*.61, h*.89
+        for col, (name, wins, won) in enumerate(teams):
+            x0, x1 = (w*.12, w*.46) if col == 0 else (w*.54, w*.88)
+            cx = (x0+x1)/2
+            canvas.create_rectangle(x0, card_y0, x1, card_y1,
+                                    fill="#14263B" if not won else "#213249",
+                                    outline=gold if won else "#41566D",
+                                    width=max(1, round(u*.003)),
+                                    tags=("winner_card",) if won else ("other_card",))
+            if won:
+                canvas.create_rectangle(x0, card_y0, x1, card_y0+u*.008,
+                                        fill=gold, outline="", tags=("winner_stripe",))
+            text(cx, h*.66, name, h*.044, (x1-x0)*.88, pale)
+            text(cx, h*.755, wins, h*.10, (x1-x0)*.86,
+                 gold if won else pale, self.score_family)
+            text(cx, h*.84, self.tr("wins"), h*.034, (x1-x0)*.88, muted)
+        text(center, h*.75, ":", h*.06, w*.07, gold, self.score_family)
+        self.highlight_winner_card(canvas, flash_active)
+
+    def edit_match(self):
+        """独立设定比赛名称、当前局数及双方已赢局数，便于纠错。"""
+        dialog = self.dialog(self.tr("settings"))
+        dialog.resizable(False, False)
+        panel = ttk.Frame(dialog, padding=18)
+        panel.pack(fill="both", expand=True)
+        left, right = self.model.teams(mirrored=self.secondary is not None)
+        values = [
+            (self.tr("match_title"), self.model.title),
+            (self.tr("current_game"), str(self.model.game)),
+            (f"{left[0]} — {self.tr('wins')} ({self.tr('left_name')})", str(left[2])),
+            (f"{right[0]} — {self.tr('wins')} ({self.tr('right_name')})", str(right[2])),
+        ]
+        fields = []
+        for row, (label, value) in enumerate(values):
+            ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=5)
+            field = ttk.Entry(panel, width=28)
+            field.insert(0, value)
+            field.grid(row=row, column=1, sticky="ew", pady=5)
+            fields.append(field)
+        def save():
+            try:
+                title = fields[0].get().strip()
+                game, left, right = (int(field.get()) for field in fields[1:])
+                if not title or game < 1 or min(left, right) < 0:
+                    raise ValueError
+            except ValueError:
+                error_label.configure(text=self.tr("invalid"))
+                return
+            self.model.title, self.model.game = title, game
+            setattr(self.model, self.control_side("left") + "_games", left)
+            setattr(self.model, self.control_side("right") + "_games", right)
+            dialog.destroy()
+            self.redraw()
+        error_label = ttk.Label(panel, foreground="#ab2525", wraplength=420)
+        error_label.grid(row=5, column=0, columnspan=2, sticky="ew")
+        ttk.Button(panel, text=self.tr("ok"), command=save).grid(row=4, column=0, pady=(12, 0), sticky="ew", padx=(0, 6))
+        ttk.Button(panel, text=self.tr("cancel"), command=dialog.destroy).grid(row=4, column=1, pady=(12, 0), sticky="ew")
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        dialog.bind("<Return>", lambda event: save())
+        fields[0].focus_set()
+        self.wait_dialog(dialog)
+
+    def on_double_click(self, event):
+        # 仅在队名区域执行双击改名。控制端与显示端方向相反。
+        h = self.board.winfo_height()
+        if 0.18 * h <= event.y <= 0.40 * h:
+            is_left = event.x < self.board.winfo_width() / 2
+            self.edit_name("left" if is_left else "right")
+
+    def start_displays(self):
+        self._startup_job = None
+        if self._closing:
+            return
+        # 启动时仅定位普通窗口，不自动进入全屏。
+        try:
+            self.set_fullscreen(False)
+        except OSError as exc:
+            self.notice(self.tr("display_settings"), self.tr("display_error"))
+        if not self._closing:
+            self.board.focus_force()
+
+    def set_fullscreen(self, fullscreen):
+        self.fullscreen = fullscreen
+        if self.audience_window is not None:
+            position_window(self.audience_window, self.secondary, fullscreen)
+        position_window(self.root, self.primary, fullscreen)
+        self.root.lift()
+        self.board.focus_set()
+        self.redraw()
+
+    def toggle_fullscreen(self):
+        self.set_fullscreen(not self.fullscreen)
+
+    def on_key(self, event):
+        if self._closing:
+            return "break"
+        if self.modal is not None:
+            return
+        key = event.keysym.lower()
+
+        if key == "f11":
+            self.toggle_fullscreen()
+            return "break"
+
+        if key == "escape" and self.fullscreen:
+            self.toggle_fullscreen()
+            return "break"
+
+        # Windows 中 0x0008 是 Num Lock，不能用它过滤 Alt。
+        # 忽略各种锁定键状态；只过滤实际按住的 Shift、Ctrl、Alt。
+        alt_mask = 0x0010 if sys.platform == "win32" else 0x0008
+        if event.state & (0x0001 | 0x0004 | alt_mask):
+            return
+
+        actions = {
+            "z": lambda: self.change("left", 1),
+            "x": lambda: self.change("left", -1),
+            "t": self.reset,
+            "f": self.swap,
+            "n": lambda: self.change("right", -1),
+            "m": lambda: self.change("right", 1),
+        }
+
+        if key in actions:
+            actions[key]()
+            return "break"
+
+    def fit_font(self, text, family, size, width, bold=False):
+        """用实际文字宽度缩放字号，避免长队名或多位比分被截断。"""
+        size = max(10, int(size))
+        while size > 10:
+            f = tkfont.Font(root=self.root, family=family, size=-size,
+                            weight="bold" if bold else "normal")
+            if f.measure(str(text)) <= width:
+                break
+            size = max(10, int(size * 0.9))
+        return (family, -size, "bold" if bold else "normal")
+
+    def redraw(self, event=None):
+        if self._closing:
+            return
+        if self.audience_board is not None:
+            self.draw_design(self.board, mirrored=True)
+            self.draw_design(self.audience_board, mirrored=False)
+        else:
+            self.draw_design(self.board, mirrored=False, single=True)
+
+    def draw_design(self, c, mirrored=False, single=False):
+        """设计 A：大比分、自定义颜色队伍区域、比赛名称、计时和局数。"""
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 20 or h < 20:
+            return
+        c.delete("all")
+        c.configure(bg="#101820")
+        margin = max(6, min(w, h) * 0.023)
+        gap = margin
+        half = w / 2
+        cache = getattr(c, "_panel_image_cache", None)
+        if cache is None:
+            cache = c._panel_image_cache = {}
+        used = set()
+
+        def panel_background(slot, x0, y0, x1, y1, color, image):
+            c.create_rectangle(x0, y0, x1, y1, fill=color, outline="")
+            if image is None:
+                return
+            used.add(slot)
+            left, top = round(x0), round(y0)
+            iw = max(1, round(x1) - left)
+            ih = max(1, round(y1) - top)
+            cached = cache.get(slot)
+            if cached is None or cached[0] is not image or cached[1:4] != (iw, ih, color):
+                pixels = fit_panel_image(image, iw, ih, color)
+                photo = ImageTk.PhotoImage(pixels, master=c)
+                cached = cache[slot] = (image, iw, ih, color, photo)
+            c.create_image(left, top, anchor="nw", image=cached[4])
+
+        def text(x, y, value, size, width, color="#FFFFFF", family=None, bold=True, outline=False):
+            f = self.fit_font(str(value), family or self.family, size, width, bold=bold)
+            # 图片明暗可能不均匀，使用白字加黑色描边。
+            if outline:
+                offset = max(1, min(4, round(abs(f[1]) * 0.025)))
+                for dx, dy in ((-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)):
+                    c.create_text(x + dx * offset, y + dy * offset, text=str(value), font=f, fill="#000000")
+            c.create_text(x, y, text=str(value), font=f, fill=color)
+
+        # 赛事名称及共用比赛时间。
+        text(half, h * 0.045, self.model.title, h * 0.052, w - 4 * margin, "#D7E1EA")
+        text(half, h * 0.125, self.clock.text(), h * 0.084, w - 4 * margin,
+             "#FFFFFF", self.score_family)
+
+        teams = self.model.teams(mirrored)
+        images = self.model.team_images(mirrored)
+        top, bottom = h * 0.19, h * (0.79 if single else 0.90)
+        panel_height = bottom - top
+        for col, (name, score, games, color) in enumerate(teams):
+            x0 = col * half + margin
+            x1 = (col + 1) * half - margin
+            cx = (x0 + x1) / 2
+            image = images[col]
+            panel_background(("main", col), x0, top, x1, bottom, color, image)
+            foreground = "#FFFFFF" if image is not None else contrasting_text_color(color)
+            text(cx, top + panel_height * 0.13, name,
+                 min(panel_height * 0.13, half * 0.11), x1 - x0 - 2 * margin,
+                 foreground, outline=image is not None)
+            text(cx, top + panel_height * 0.52, score,
+                 min(panel_height * 0.63, half * 0.75), x1 - x0 - 2 * margin,
+                 foreground, family=self.score_family, outline=image is not None)
+            text(cx, top + panel_height * 0.88, f"{self.tr('wins')}: {games}",
+                 panel_height * 0.085, x1 - x0 - 2 * margin, foreground, outline=image is not None)
+        text(half, h * (0.82 if single else 0.95), self.tr("game", game=self.model.game),
+             h * 0.052, w - 4 * margin, "#D7E1EA")
+
+        # 仅一个荧幕时，底部仍显示反向的小比分供测试。
+        if single:
+            mini_images = self.model.team_images(True)
+            for col, (name, score, games, color) in enumerate(self.model.teams(True)):
+                x0, x1 = col * half + margin, (col + 1) * half - margin
+                image = mini_images[col]
+                panel_background(("mini", col), x0, h * 0.87, x1, h - margin / 2, color, image)
+                text((x0 + x1) / 2, h * 0.93, f"{name}  {score}  ({self.tr('wins')} {games})",
+                     h * 0.045, x1 - x0 - margin,
+                     "#FFFFFF" if image is not None else contrasting_text_color(color),
+                     outline=image is not None)
+
+        for slot in list(cache):
+            if slot not in used:
+                del cache[slot]
+
+
+
+if __name__ == "__main__":
+    enable_dpi_awareness()
+    root = tk.Tk()
+    app = ScoreboardApp(root, standalone=True)
+    lifecycle_log("application started")
+    try:
+        root.mainloop()
+    finally:
+        if not app._closing:
+            app.close_app()
+        lifecycle_log("Tk mainloop returned; application leaving")
